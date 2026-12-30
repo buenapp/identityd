@@ -4,6 +4,7 @@ Reference for running the server: configuration, network clients, the key file, 
 restore, and the audit log. Build and install steps are in the [README](../README.md).
 
 - [Run](#run)
+- [Upgrading from 0.2.6](#upgrading-from-026)
 - [TCP clients with mutual TLS](#tcp-clients-with-mutual-tls)
 - [Key file](#key-file)
 - [Backup and restore](#backup-and-restore)
@@ -16,8 +17,93 @@ restore, and the audit log. Build and install steps are in the [README](../READM
 Copy the installed sample configuration (`/usr/local/etc/identityd/identityd.conf.sample` under
 a `/usr/local` prefix, or `<prefix>/etc/identityd/identityd.conf.sample`) to the deployment's
 configuration path (default `/usr/local/etc/identityd/identityd.conf` for the service script) and
-adjust it; every key in the sample shows its default and valid range. `etc/rc.d/identityd` is the
+adjust it; the sample comments give defaults and valid ranges. `etc/rc.d/identityd` is the
 FreeBSD service script.
+
+## Upgrading from 0.2.6
+
+0.3.0 does not convert a 0.2.6 database in place and ships no conversion tool. Identities, groups
+and edges stored in a 0.2.6 database are not imported, and passwords (with their SCRAM material)
+and TOTP secrets are not carried over: they must be created again in a new database initialized
+by 0.3.0. An empty 0.2.6 database, one in which no user records exist (for example one that 0.2.6
+only opened and never wrote user data to), is accepted by 0.3.0 directly; startup then writes its
+schema marker and key check records and runs normally.
+
+1. Stop 0.2.6 (for example `service identityd stop` or SIGTERM to its pid) and wait for it to
+   exit.
+2. Keep a copy of its database directory (or keep the directory itself untouched and work on a
+   separate directory) together with its 0.2.6 configuration and binary for fallback to 0.2.6.
+   Do not reuse that directory for 0.3.0.
+3. Create the key file with `idctl keygen --out <path>` (see [Key file](#key-file)): an absolute
+   path outside the new database directory, mode `0600`, owned by the user that runs 0.3.0. Keep
+   a separate secure backup of it, and in a FreeBSD jail set `allow.mlock` before starting 0.3.0.
+4. Prepare a configuration for 0.3.0 with a new, empty `[database] path` (the directory may be
+   missing or empty), `[credentials] key_file = <path>` and at least one `[client.<name>] uid`
+   matching the user id of every local client such as `idctl` (`id -u`). For a client connecting
+   over TCP set its `cert_uri` as well. If the old configuration set `[server] listen`, 0.3.0 now
+   opens a TCP port on that address with mandatory mutual TLS: unset `listen` to stay on Unix
+   sockets only, or configure `[tls]` `cert`, `key` and `client_ca` and a client `cert_uri`, and
+   review network exposure because 0.2.6 did not open that port. A 0.2.6 configuration file
+   parses on 0.3.0, while a 0.3.0 configuration using `[credentials]` or new `[tls]` keys such as
+   `ktls` is refused by 0.2.6.
+5. Start 0.3.0 with `--config` (and `--pid-file` if used) and wait for `identityd ready` in the
+   log. Startup writes the credential schema marker and check records to the new database and
+   starts listening.
+6. With `idctl` create the identities, groups and edges again and set new passwords
+   (`idctl passwd <id>`) and TOTP secrets (`idctl totp <id>`).
+
+A refused 0.3.0 startup exits with status 1 and leaves no socket file or pid file behind. The
+start errors to handle are:
+
+- `PlaintextDatabase`: the configured database directory contains user records (identities,
+  groups or credentials) without 0.3.0's check records, typically a 0.2.6 database pointed to by
+  mistake. The logged line is:
+
+  ```text
+  identityd: PlaintextDatabase: database at <dir> has user records but no credential check records; it is a plaintext database or its check records were removed; create a new database with a provisioned key (doc/design/credential-encryption.md)
+  ```
+
+  Point `[database] path` at a new empty directory. Leave the 0.2.6 directory for 0.2.6.
+
+- No `[client.*] uid` configured:
+
+  ```text
+  identityd: <config-path>: no [client.*] uid is configured; the Unix socket refuses every peer
+  ```
+
+  Add `uid = <numeric uid>` to at least one `[client.<name>]` section for the local user that
+  runs `idctl`. The same configuration without `uid` was accepted by 0.2.6.
+
+- `CredentialKeyRequired` (key file not set):
+
+  ```text
+  identityd: CredentialKeyRequired: [credentials] key_file is not configured
+  ```
+
+  Set `[credentials] key_file` to the key file created in step 3.
+
+- `listen` set without a client `cert_uri` or `[tls]` server certificate:
+
+  ```text
+  identityd: <config-path>: [server] listen requires a [client.*] cert_uri
+  identityd: <config-path>: [server] listen requires [tls] cert
+  ```
+
+  Remove `listen` to run on the Unix socket only, or configure `cert_uri` on a
+  `[client.<name>]` section and `cert`, `key` and `client_ca` under `[tls]`.
+
+Going back to 0.2.6: 0.2.6 can open its own database directory again, also after a refused 0.3.0
+start. Its stored identities, groups, edges, password records and TOTP secrets are unchanged by
+that refused start. Stop 0.3.0 if it is running and start 0.2.6 on its own 0.2.6 directory (or
+the preserved copy) with the 0.2.6 configuration.
+
+**Warning: never open a database that 0.3.0 has initialized with 0.2.6.** 0.2.6 does not refuse
+it: it starts and serves ordinary reads. A password set in 0.3.0 cannot be verified by 0.2.6, and
+setting a password there (`idctl passwd`) replaces the encrypted record with a plaintext one
+without refusing. 0.3.0 still starts on that database afterwards, but reports `CredentialDamaged`
+(`verify` fails with `error: internal: CredentialDamaged (verify password)`) for each credential
+0.2.6 overwrote. Use 0.2.6 only on its own 0.2.6 database directory, never on a database 0.3.0
+has initialized.
 
 ## TCP clients with mutual TLS
 
@@ -113,10 +199,10 @@ install -d -o identityd -g identityd -m 0700 /var/db/identityd-backups
 
 The rc.d service runs `identityd` as user `identityd` by default
 (`identityd_user`); the database directory and credential key file must also be owned by that
-user. The offline check and restore commands require the effective user to own the backup
-directory, target directory, restore guard, target lock file and key file. Running them as root
-against a service-owned database fails with `BackupDirectoryOwnerMismatch` or
-`TargetDirectoryOwnerMismatch`; run them as the service user.
+user. The offline check requires the effective user to own the backup directory and key file.
+Restore also requires ownership of the target directory, restore guard and target lock file.
+Running as root against a service-owned backup or database fails with
+`BackupDirectoryOwnerMismatch` or `TargetDirectoryOwnerMismatch`; run them as the service user.
 
 Set `[client.<name>] backup = true` on a local Unix client with `uid`. Use the numeric uid of
 the service user from `id -u identityd`; the example uses 1005:
@@ -159,8 +245,8 @@ DATA_DIR=/var/db/identityd
 BACKUP_DIR=/var/db/identityd-backups
 ```
 
-Use `$BACKUP_DIR` for `[backup] directory`; the configuration example above shows the default
-path.
+Use `$BACKUP_DIR` for `[backup] directory`; the configuration example above shows a suggested
+path, and backup is disabled when `directory` is unset.
 
 From a root shell, take a backup and verify it as the service user; the root shell only captures
 the returned backup path:
@@ -370,7 +456,9 @@ sweep schedule and a block scan schedule. Each has its own due time, its own tra
 budget and its own 60 s idle timer set when that schedule finishes, using the writer's existing
 condition-variable timer with no polling thread or sleep loop. A running expunge job adds a
 third schedule on the writer (own due time, own 16 write transactions budget, read-only steps
-not counted). Each writer loop turn serves queued writes first and runs at most one maintenance
+not counted). An active open-block accumulator rebuild adds a fourth, read-only schedule
+(at most 1,024 decoded records per step, no write budget). Each writer loop turn serves
+queued writes first and runs at most one maintenance
 unit, and only from a schedule whose due time has passed; due schedules take turns and none
 runs during another's pause. Full rules are in
 [audit-log.md](design/audit-log.md#cleanup-cadence):

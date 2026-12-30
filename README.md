@@ -94,8 +94,12 @@ permission for both. It removes them on exit.
 
 ## Status
 
-Version 0.2.6. The server listens on a Unix socket and, when `[server] listen` is set, on TCP
-with mandatory TLS 1.3 mutual authentication.
+Version 0.3.0. The server listens on Unix sockets with peer uid client matching and, when
+`[server] listen` is set, on TCP with mandatory TLS 1.3 mutual authentication and kTLS offload
+policy. Credentials are always encrypted at rest with a configured key file. The server supports
+hot backup, offline restore and backup verification, and an append-only audit log with queries,
+retention and expunge. 0.3.0 refuses a 0.2.6 database that contains data and leaves the stored
+data unchanged; see [Upgrading from 0.2.6](doc/OPERATIONS.md#upgrading-from-026).
 
 ## License
 

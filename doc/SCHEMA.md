@@ -17,7 +17,7 @@ document run in the consumer (until identityd has per-entity ACLs).
 | Identity document | `identity_store.zig`, namespace `identities` | Fields `display_name`, `email` (nullable, unique index), `handle` (nullable, unique index), `type` (u8, non-unique index), `status` (u8, non-unique index), `created_at`, `updated_at`, `attributes` (CBOR map text -> bytes) |
 | Group document | `group_store.zig`, namespace `groups` | Fields `name` (unique index), `description`, `type` (0 group, 1 role, 2 ou), timestamps, attributes |
 | Edge | `edge_store.zig`, namespaces `edges` and `edges_rev` | Key `{from}\x00{edge_type}\x00{to}`, forward and reverse written in one batch. `hasEdge`, prefix scans from a node or to a node, `hasPath` and `reachable` follow **one** edge type, forward only |
-| Credential | `credential_store.zig`, namespace `credentials` | Key `{identity_id}\x00{type_byte}`: **at most one credential of each type per identity**. Values are encrypted with the daemon key file (XChaCha20-Poly1305); the plaintext TOTP value is a 20-byte secret followed by the last accepted step as a big-endian u64, sealed as 28 bytes. Check records under reserved keys use the same namespace |
+| Credential | `credential_store.zig`, namespace `credentials` | Key `{identity_id}\x00{type_byte}`: **at most one credential of each type per identity**. Values are encrypted with the daemon key file (XChaCha20-Poly1305); the TOTP plaintext is a 20-byte secret followed by the last accepted step as a big-endian u64 (28 bytes), sealed into a 73-byte encrypted record. Check records under reserved keys use the same namespace |
 | Audit log | `audit_store.zig` (`audit`, `audit_meta`) | CBOR change records and lookup metadata |
 
 Limits that shape the conventions:
@@ -698,7 +698,7 @@ on the org's attributes or `slug` (F1) as the human-facing name.
 
 | Not modeled | Why, and where it lives |
 |---|---|
-| Audit trail | identityd keeps append-only audit records in the dedicated `audit` namespace; retention and the tamper-evidence chain are designed in `doc/design/audit-log.md`, not yet implemented. Product activity is product-local. Documents are current state; history in documents would grow without bound and race on whole-document updates |
+| Audit trail | identityd keeps append-only audit records in the dedicated `audit` namespace; retention is implemented and the tamper-evidence chain is designed in `doc/design/audit-log.md` but not yet implemented. Product activity is product-local. Documents are current state; history in documents would grow without bound and race on whole-document updates |
 | Edge attributes (granted_at, granted_by, role weight) | Design non-goal. Who/when lives in the audit namespace; the role is the edge type |
 | Org teams with inherited roles | Single-edge-type BFS cannot answer it (section 3.5) |
 | Product content: form fields, submissions, webhooks, billing, product settings | Owned by each product database, keyed by identityd ids |

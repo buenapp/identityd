@@ -99,7 +99,7 @@ kqueue, epoll and IOCP) and the C library.
   | TLS reload thread | 1 when `listen` is set | Reads and validates cert, key, client_ca and crl files on SIGHUP, builds and swaps the TLS configuration, runs CRL warning/expiry timers | Connections, sockets, database access |
   | Audit permission reload thread | 1 when the daemon starts with a config path | Wakes on SIGHUP, reads the startup config file (regular files only, nonblocking open), parses and validates it and publishes per-client `audit_read` and `audit_expunge` booleans to atomic bits | Connections, sockets, LMDB, TLS files, daemon or worker event loops |
   | Writer thread | 1 | Applies queued writes in group commits (one nested transaction per write), takes the backup copy gate and cancels an active copy before growing the map behind the quiesce barrier | Sockets |
-  | Crypto threads | `server.crypto_threads` (1 to 64; default CPUs / 4) | Argon2id and PBKDF2 (SCRAM) work handed to them as jobs | Sockets, database access, anything that blocks on I/O |
+  | Crypto threads | `server.crypto_threads` (1 to 64; default CPUs / 4 clamped to 1..64) | Argon2id and PBKDF2 (SCRAM) work handed to them as jobs | Sockets, database access, anything that blocks on I/O |
   | Backup coordinator, copy and sink threads | One coordinator thread while backup is enabled; one copy thread and one file-sink thread per active job | Coordinator starts one backup job at a time and routes one completion to the originating worker event loop; copy thread runs compacting `mdb_env_copyfd2` into a socketpair and stores its result before closing its endpoint; sink thread owns staging creation, paced writes, SHA-256, fsyncs, manifest, atomic rename and cleanup | Database writes, worker event loops, writer time; storage calls run only on the sink thread, and a blocked sink is never joined by cancellation or shutdown |
 
   Each worker owns its born event port, slot table, connections, pending-job map, LMDB read
@@ -151,7 +151,8 @@ kqueue, epoll and IOCP) and the C library.
   process. A reload thread event-loop failure logs an error and shuts the daemon down with
   `ReloadThreadFailed`.
 - **Configuration.** `[server]` (`socket`, `listen`, `workers`, `max_connections`,
-  `crypto_threads`), `[database]`, `[credentials]` (`key_file`), `[tls]` (`cert`, `key`,
+  `crypto_threads`), `[database]`, `[credentials]` (`key_file`), `[backup]`
+  (`directory`, `max_write_rate`), `[audit]` (`retention_days`), `[tls]` (`cert`, `key`,
   `client_ca`, `crl`, `ktls`, `handshake_threads`, `handshake_queue`, `handshake_timeout_ms`,
   `max_tls_connections`), `[client.<name>]` (`cert_uri`, `uid`, `backup`, `audit_read`,
   `audit_expunge`), `[argon2]` and `[scram]` are used. SIGHUP reloads the four TLS files and the
@@ -321,7 +322,8 @@ daemon hands over a connection, or a signal arrives.
 worker's slot table holds `ceil(max_connections / workers)` slots, allocated at startup. An
 explicit value ranges from 1 to 1048576 and is refused at startup when the descriptors
 available do not cover it; unset, it defaults to `min(65536, descriptors available)` after a
-reserve of 64 descriptors plus 4 per worker (the daemon raises the soft `RLIMIT_NOFILE` to the
+reserve of 64 descriptors plus 4 per worker and 2 per handshake thread when TCP is enabled
+(the daemon raises the soft `RLIMIT_NOFILE` to the
 hard limit first). One slot costs 144 bytes of bookkeeping, written once at startup; a
 connection costs nothing more until it holds bytes. A connection accepted when the total is
 reached, or when no accepting worker has a free slot, is closed at once without a response
@@ -997,7 +999,8 @@ multi-version concurrency control). LMDB named databases are called namespaces h
 - **TLS operations.** The server certificate/key, client CA and optional CRL are configured by
   startup paths. They must be readable by the daemon's user (the `identityd` user in the shipped
   rc script) when a reload happens. To rotate the server certificate and key, write a matching
-  pair with `serverAuth` EKU and the listener's host names into the configured `cert` and `key`
+  pair with `serverAuth` EKU and the URI SAN clients expect (such as `identityd:server/main`)
+  into the configured `cert` and `key`
   paths, then run `service identityd reload` (or send SIGHUP to identityd). To rotate a CRL, write
   a fresh CRL whose `lastUpdate <= now < nextUpdate` into the configured `crl` path and reload.
   Reload is atomic at the configuration level: a failed reload keeps the old files and state and
@@ -1055,22 +1058,23 @@ multi-version concurrency control). LMDB named databases are called namespaces h
 | Workers | 1 to 256 (default: cpuset CPUs minus crypto threads, and minus handshake threads when TCP is enabled) | `server.workers` |
 | Connections, daemon total | 1 to 1048576 (default `min(65536, descriptors available)` after a reserve of 64 plus 4 per worker and 2 per handshake thread when TCP is enabled); slot tables of `ceil(max_connections / workers)` per worker, 144 bytes per slot at startup | `server.max_connections` |
 | Handshake threads | 1 to 64, default `clamp(CPUs / 8, 1, 8)`; each owns one balanced TCP listener and one deadline timer | `[tls] handshake_threads` |
-| Unfinished handshakes, all handshake threads | 16 to 8192, default 2048; full: new accepts close at once | `[tls] handshake_queue` |
+| Unfinished handshakes pool sizing | 16 to 8192, default 2048; each thread allocates `ceil(handshake_queue / threads)` slots and closes a new accept at once when its own slots are full | `[tls] handshake_queue` |
 | Handshake deadline | 100 to 60000 ms from accept, default 5000; oldest pending per thread; one born timer per thread; refused timer closes pending handshakes and keeps the thread running | `[tls] handshake_timeout_ms` |
 | TLS connections | 1 to 1048576, default `min(max_connections, max(256, floor((physmem / 16) / 64 KiB)))`, never above `max_connections` | `[tls] max_tls_connections` |
 | TLS per-connection budget | 64 KiB: measured SSL state up to 39.9 KiB, 16 KiB output chunk, 8 KiB kernel/kTLS allowance | design section 4 |
 | TLS record drain threshold | `1 + written / 16 KiB` records per successful `SSL_write`; drain at 2^23 sent records | `tls.DRAIN_THRESHOLD_DEFAULT` |
 | TLS output chunk | at most 16 KiB, pooled per worker, one per connection while flushing; pointer and length fixed during retry | `tls.CHUNK_SIZE` |
 | CRL expiry warning | 7 days before earliest `nextUpdate`, immediate when less remains, error at expiry; refreshed and re-armed by reload | `tls_reload.CRL_WARNING_SECS` |
-| Listen backlog | the kernel maximum, capped by `kern.ipc.soacceptqueue` (4096 by default); connects are refused once 1.5 times as many wait | born `unix_posix.listen` |
-| LMDB reader slots | at least `workers + 1` (default `2 * workers + 8`) | `database.max_readers` |
+| Unix listen backlog | the kernel maximum, capped by `kern.ipc.soacceptqueue` (4096 by default); connects are refused once 1.5 times as many wait | born `unix_posix.listen` |
+| TCP listen backlog | 511 requested per handshake listener (born default), capped by `kern.ipc.soacceptqueue` | `tls_listener` `openTcp` |
+| LMDB reader slots | explicit values 2 to 65536 and at least `workers + 1` (default `2 * workers + 8`) | `database.max_readers` |
 | Buffer size classes per connection | 4 KiB, 8 KiB, 16 KiB, 32 KiB, one maximal frame, two maximal frames; acquired only while holding bytes | `buffer_pool.CLASS_SIZES` |
 | Retained free buffers per class and worker | 4 MiB | `buffer_pool.RETAIN_BYTES_PER_CLASS` |
 | Logical write budget per connection | two maximal frames | `connection.WRITE_BUF_LEN` |
 | Write space reserved per pending deferred reply | 1 KiB | `connection.DEFERRED_REPLY_MAX` |
 | Frames dispatched per connection per batch | 256 | `worker.DISPATCH_BUDGET` |
 | Password jobs per connection | 16; beyond it parsing waits | `worker.CRYPTO_JOBS_PER_CONNECTION_MAX` |
-| Crypto threads | 1 to 64 (default CPUs / 4) | `server.crypto_threads` |
+| Crypto threads | 1 to 64 (default CPUs / 4 clamped to 1..64) | `server.crypto_threads` |
 | Queued plus unread crypto jobs, all workers | 256 | `crypto_pool.MAX_JOBS` |
 | Password length | 1024 bytes | `crypto_pool.MAX_PASSWORD_LEN` |
 | `[argon2]` memory / iterations / parallelism | 8 to 1048576 KiB and at least 8 x parallelism / 1 to 16 / 1 to 8 | `config` |
@@ -1081,7 +1085,7 @@ multi-version concurrency control). LMDB named databases are called namespaces h
 | Display name / email / handle / attributes | 1024 / 320 / 64 / 16384 bytes | `validate` |
 | Graph traversal | depth 16, 256 visited nodes (over the limit: `TraversalLimit`) | `edge_store` |
 | Writer ops per group commit | 1024 (1 to 65536) | `database.writer_batch` |
-| Writer queue plus in-flight ops, all workers | 4096 (4 groups); full: `busy` | `writer.zig` |
+| Writer ops queued, running or awaiting completion pop, all workers | 4 * `writer_batch` (4096 by default); full: `busy` | `writer.zig`, `daemon/main.zig` |
 | Written keys per group | 16384 (64 to 32768); over it the op runs alone | `database.writer_dirty_keys` |
 | Edges deleted with an entity | 1024 (0 to 16384); over it: `has_edges` | `database.delete_edges_max` |
 | Map growth attempts before failing the op | 8 | `writer.GROW_ATTEMPTS_MAX` |
@@ -1096,8 +1100,8 @@ changes.
 | Planned | Changes |
 |---|---|
 | Engine features from SCHEMA.md section 9: identity types 3-14, credential type 0x05, bounded type-filtered listing and the remaining list/update requests, conditional update and delete | Store and protocol surface; conditional writes run inside one write transaction, which also makes 3.4's read-check-write explicit |
-| Credential key rotation, KEK/OpenBao key wrapping, an audit namespace | Storage model in section 5 and [doc/design/credential-encryption.md](design/credential-encryption.md) |
-| Asynchronous client library for services (non-blocking connect, request multiplexing, mutual TLS server verification against a configured private CA) | Client side only; the blocking `Client` stays for `idctl` |
+| Credential key rotation and KEK/OpenBao key wrapping | Storage model in section 5 and [doc/design/credential-encryption.md](design/credential-encryption.md) |
+| Asynchronous client library for services (non-blocking connect and request multiplexing) | Client side only; the blocking `Client` stays for `idctl` |
 | Per-client access control and rate limits | Dispatch checks per connection |
 
 Client connections to identityd authenticate with mutual TLS and a configured private CA on both sides,
@@ -1154,9 +1158,10 @@ backup copy thread -> socketpair -> backup file-sink thread -> backup directory
 - **Retention maintenance on the writer:** record sweep and block scan are two independent
   schedules on the writer, each with its own due time, its own 16-write-transaction budget
   (1 s pause per schedule after 16 write attempts; failed rebuilds count) and its own 60 s
-  idle timer set when that schedule ends. `next_cleanup_mono_ns` is the earlier of the two due
-  times. Every writer loop turn serves queued writes first and runs at most one maintenance
-  unit, only from a schedule whose due time has passed, alternating when both are due (other
+  idle timer set when that schedule ends. `next_cleanup_mono_ns` is the minimum of all active
+  maintenance due times (including any expunge or open-block rebuild due time). Every writer
+  loop turn serves queued writes first and runs at most one maintenance unit from an active
+  schedule whose due time has passed, taking turns when several are due (other
   units are guard persist or disk refresh). Neither schedule waits for the other's backlog.
   An eligible record is removed within 60 s of eligibility plus eligible records in front and
   the rest of a running sweep; a due block rebuilds within 60 s of due plus one full scan with

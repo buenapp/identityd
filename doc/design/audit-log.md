@@ -16,7 +16,7 @@
   `(log id, sequence)` stays unique across restores.
 - Recorded operations are set_password, set_totp, remove_credential, add_edge,
   remove_edge, delete_identity, delete_group, create_identity and create_group.
-  `[audit] retention_days` defaults to 365 days or `forever`.
+  `[audit] retention_days` defaults to 365 days and accepts 1..36500 or `forever`.
 - Lookup by id uses one block Bloom filter per closed block of 4096 records.
   Reads are a paged, permission-gated wire request and `idctl` command.
 - Expunge replaces one id with empty placeholders, updates or rebuilds its
@@ -58,9 +58,9 @@ Rules:
 ## Client identity and request context
 
 `Config.Client` has `name` (1 to 64 bytes, `config.validClientName`), `uid`,
-`cert_uri`, `backup` and `audit_read`. Client identities and their order (names,
-`uid`, `cert_uri` and client indices) are immutable startup data. The `audit_read`
-boolean permission is the one client-table field reloaded by SIGHUP.
+`cert_uri`, `backup`, `audit_read` and `audit_expunge`. Client identities and their order
+(names, `uid`, `cert_uri` and client indices) are immutable startup data. The `audit_read`
+and `audit_expunge` boolean permissions reload together on SIGHUP.
 
 - Unix accept calls `getpeereid` and maps the effective uid to a client index
   (`server.Daemon.resolvePeer`).
@@ -1923,6 +1923,7 @@ load is an acceptance measurement in the implementation split.
   (105.4 B/record), 400 MB filters, paged sparse lookup about 0.25 s warm plus
   up to about 1 s cold filter read.
 - Daemon expunge jobs, marker writes, retention cleanup cadence, filter due
-  rebuilds, disk warnings, restore sidecar ordering, group parent append,
-  filter-probe caps and HMAC chain are design items to implement and measure by
-  the acceptance steps above.
+  rebuilds, disk warnings, restore sidecar ordering, group parent append and
+  filter-probe caps are implemented; their acceptance measurements are in
+  [BENCHMARKS.md](../BENCHMARKS.md). Only the HMAC tamper-evidence chain remains
+  to implement and measure.

@@ -852,6 +852,148 @@ and 700 with a rolling 16-word schedule. Both modes executed the same instructio
 only the cycles varied, from 1.9 to 3.0 us per block in either mode, consistent with the
 difference between the modes in 0.2.5. Argon2id and TOTP are unchanged.
 
+## Version 0.3.0
+
+ReleaseSafe builds of 0.2.6 (merge commit `57e1260`, whose code matches `5bf633e`) against
+release code `c9b756a` (master `fc37f40` plus version and document edits; `src/` and `build.zig`
+identical to `fc37f40`). Both daemons use 4 workers and 2 crypto threads, default `map_size`,
+default `max_connections` (except the TLS run), default Argon2id and SCRAM parameters. Both
+builds contain the ReleaseSafe `"integer overflow"` runtime-check string (count 1). Measured on
+the same 20-thread Xeon E5-2620 v4 host of the sections above, now running FreeBSD
+15.1-RELEASE-p2. Databases are fresh on a local ZFS dataset (`compression=on`, `sync=standard`)
+for every daemon start; each start runs an untimed preload and warm-up run that is excluded from
+the daemon CPU delta, then one measured run with `--preload-mode existing`. The load generator is
+one ReleaseSafe `identityd-bench` binary built from the release code, used for both daemons. The
+0.2.6 daemon has no `[credentials] key_file`; the 0.3.0 daemon adds a provisioned key file outside
+the database directory and `[client.<name>] uid` mappings. Both runs also map the same local uid.
+
+Every daemon is pinned with `cpuset -l` to CPUs disjoint from the load generator; `cpuset -g -p`
+verified the daemon mask at startup. Daemon CPU time per request is user plus system time from
+`procstat -r <pid>` immediately before and after the measured bench run, divided by answered
+requests, so it excludes preload and shutdown and is much less sensitive to host noise than
+throughput. Runs pair the two builds in alternating order (0.2.6, 0.3.0 then 0.3.0, 0.2.6).
+Every table cell is `median (min to max)` of the runs named for that workload. Every reported run
+finished with `errors=0`, every worker reported `internal=0` and every daemon exited 0 on SIGTERM.
+An earlier full pass during a system backup and external compile burst (1-minute load average up
+to 96) was excluded from these tables. The numbers below are one clean session plus four more
+`get` rounds run afterwards, with no runs from those dropped.
+
+Method per workload:
+
+| Workload | Daemon CPUs (`cpuset -l`) | Bench CPUs | Bench shape | Preload | Requests per run | Runs |
+|---|---|---|---|---|---|---|
+| `get` Unix depth 32 | `0-3` | `4-13` | 8 threads x 8 conns, depth 32 | 10,000 | 10,000,000 | 8 runs per build (4 rounds from the main session plus 4 interleaved rounds after) |
+| `create_delete` depth 1 | `0-11` | `12-19` | 4 threads x 16 conns, depth 1 | 10,000 | 100,000 (pairs) | 5 pairs (10 runs) |
+| `add_edge_new` depth 1 | `0-11` | `12-19` | 4 threads x 16 conns, depth 1 | 10,000 | 100,000 | 5 pairs (10 runs) |
+| `verify` | `0-11` | `12-19` | 4 threads x 4 conns, depth 4 | 100 identities, 16 passwords | 80 | 5 pairs (10 runs) |
+| `get_scram_credential` depth 32 | `0-11` | `12-19` | 4 threads x 16 conns, depth 32 | 10,000 identities, 256 passwords | 3,000,000 | 4 pairs (8 runs) |
+| `get` TLS depth 32 (0.3.0) | `0-7` | `12-19` | 8 threads x 8 conns, depth 32 | 10,000 | 5,000,000 | 4 fresh runs |
+
+1-minute load average before and after measured runs ranged from 8.7 to 18.8 (5-minute average
+12.9 to 19.9) for the main session's write and credential runs, and from 12.3 to 29.5 (5-minute
+16.2 to 20.9) across all 8 `get` rounds. Measured run durations (bench-reported seconds) were
+10.3 to 16.5 s for `create_delete` and 11.2 to 13.4 s for `add_edge_new`, 3.5 to 3.8 s for
+`verify`, 1.2 to 3.0 s for `get_scram_credential`, and 2.4 to 10.2 s for `get` depth 32 (most under
+3.7 s; two 0.2.6 runs hit external stalls at 9.4 and 10.2 s).
+
+### `get` at depth 32 over the Unix socket
+
+| build | rps | p50 us | p99 us | Daemon CPU us/req |
+|---|---|---|---|---|
+| 0.2.6 (`57e1260`) ReleaseSafe | 3371806 (977883 to 4175428) | 459 (199 to 479) | 2599 (979 to 45999) | 1.10 (0.95 to 1.34) |
+| 0.3.0 (`c9b756a`) ReleaseSafe | 2756036 (1836493 to 3473370) | 494 (359 to 549) | 2899 (1299 to 11999) | 1.17 (1.12 to 1.26) |
+
+Paired throughput ratios between the two runs of each round range from 0.65 to 2.58
+(median 0.84), and paired CPU deltas per request have median +0.09 us (-0.17 to +0.22).
+Ranges overlap widely under the observed load swings (1-minute load up to 29.5):
+throughput medians move with external contention rather than showing a clean `get`
+regression. `get` decrypts no credentials and writes no audit records, so credential
+encryption and audit logging do not sit on its request path; the paired CPU difference
+is small and inside the run ranges.
+
+### Writes at depth 1 (`create_delete` and `add_edge_new`)
+
+Latency percentiles are in microseconds. `create_delete` throughput is individual write
+operations per second (`writes_per_s`); its pair count per second is half that (`rps`).
+
+| Workload | Build | Throughput/s | p50 us | p99 us | p99.9 us | Daemon CPU us/req |
+|---|---|---|---|---|---|---|
+| `create_delete` | 0.2.6 | 16034 (15361 to 19426) | 8199 (5799 to 8299) | 12999 (11999 to 21999) | 25999 (20999 to 64999) | 90.37 (67.15 to 93.40) |
+| `create_delete` | 0.3.0 | 13215 (12101 to 16580) | 9699 (6599 to 10999) | 14999 (13999 to 26999) | 23999 (20999 to 109999) | 115.77 (82.50 to 122.74) |
+| `add_edge_new` | 0.2.6 | 8567 (8119 to 8901) | 7399 (6999 to 7699) | 13999 (12999 to 15999) | 36999 (18999 to 49999) | 97.29 (91.08 to 103.48) |
+| `add_edge_new` | 0.3.0 | 7588 (7477 to 7984) | 8499 (7999 to 8599) | 13999 (12999 to 14999) | 26999 (24999 to 28999) | 114.39 (108.41 to 118.21) |
+
+Paired comparisons (0.3.0 relative to or minus 0.2.6 in the same pair):
+
+| Workload | Paired throughput ratio median (range) | Paired p50 delta us median (range) | Paired p99 delta us median (range) | Paired CPU us/req delta median (range) |
+|---|---|---|---|---|
+| `create_delete` | 82.42% (75.25% to 89.69%) | +1700 (+800 to +2700) | +3000 (-8000 to +7000) | +25.4 (+15.1 to +43.5) |
+| `add_edge_new` | 89.14% (85.25% to 93.19%) | +800 (+600 to +1500) | 0 (-2000 to +1000) | +17.7 (+11.1 to +23.3) |
+
+Writes are slower in 0.3.0. 0.2.6 commits graph and credential changes with one group commit and
+one disk sync per batch. 0.3.0 also builds and encodes audit records for each mutation, appends
+them to the `audit` namespace with block Bloom filter and `audit_meta` updates inside the same
+commit group, and encrypts credential records. That adds writer encoding and LMDB page work and
+more dirty pages flushed and synced at commit, which lengthens group commit and the depth-1 wait
+for a group slot (median CPU per answered request rises about 18 to 25 us). Group commit still
+performs one commit sync per batch rather than a sync per request; `create_delete` p99.9 is wide
+on both builds (21,000 to 110,000 us) and its median difference is not stable on this host. The
+ratios here sit in line with the audit write path acceptance section against its pre-audit
+control (`b458677`), where `create_delete` reached 82.5 to 84.6 percent and `add_edge_new`
+85.4 to 93.8 percent of control throughput. The write cost is accepted for 0.3.0 and nothing was
+tuned for it.
+
+### `verify` and `get_scram_credential`
+
+`verify` (depth 4, 16 connections) is limited by Argon2id hashing on 2 crypto threads, so latencies
+are queue waits on 64 requests in flight. `get_scram_credential` is at depth 32. Latencies below
+are microseconds for `get_scram_credential` and milliseconds for `verify`.
+
+| Workload | Build | rps | p50 | p99 | Daemon CPU per request |
+|---|---|---|---|---|---|
+| `verify` | 0.2.6 | 22 (21 to 23) | 1900 ms (1800 to 2100) | 2967 ms (2903 to 3061) | 91.15 ms (88.76 to 95.28) |
+| `verify` | 0.3.0 | 22 (22 to 23) | 1800 ms (1700 to 1900) | 2927 ms (2824 to 2999) | 89.41 ms (87.41 to 90.48) |
+| `get_scram_credential` | 0.2.6 | 2303158 (1852110 to 2451001) | 709 us (689 to 739) | 2249 us (1799 to 7999) | 1.72 us (1.60 to 1.88) |
+| `get_scram_credential` | 0.3.0 | 1049302 (989404 to 1140658) | 1699 us (1599 to 1799) | 4499 us (4199 to 4899) | 3.80 us (3.50 to 4.00) |
+
+`verify` is unchanged within run spread: Argon2id (~90 ms of CPU per verification) dwarfs the
+credential open cost. `get_scram_credential` is about half as fast in 0.3.0: paired throughput
+ratio median is 47.05% (range 42.83% to 54.33%), p50 rises by 980 us median (+910 to +1,080 us)
+and daemon CPU rises by 2.00 us per request median (+1.90 to +2.27 us). That cost is
+XChaCha20-Poly1305 opening of the stored SCRAM record on each worker read (tag verification and
+decryption of a 100-byte record with 45-byte overhead); 0.2.6 read the plaintext record without
+decryption. It matches the credential encryption section above, which measured 47.6% of control
+throughput at depth 32 and a 1.70 us CPU increase against its pre-encryption control.
+
+### `get` over TLS at depth 32 (0.3.0 only)
+
+Server `ktls = require` (server-side kernel TLS offload active), 4 handshake threads,
+`max_connections = 4096`, on CPUs `0-7`; `identityd-bench` uses userland TLS 1.3 (no client kTLS)
+with the throwaway test PKI on CPUs `12-19`. 1-minute load average before and after runs was
+13.99 to 14.37; runs took 3.1 to 3.4 s and each completed with `errors=0`, 64 TLS handshakes per
+run and 0 handshake errors. 0.2.6 is not measured over TLS because 0.2.6 has no TCP listener.
+
+| build | rps | p50 us | p99 us | p99.9 us | Daemon CPU us/req |
+|---|---|---|---|---|---|
+| 0.3.0 ReleaseSafe | 1570174 (1483249 to 1616664) | 1249 (1199 to 1299) | 2549 (2399 to 2999) | 8249 (7399 to 14999) | 2.25 (2.05 to 2.30) |
+
+The throughput median sits within the run range of the earlier TLS depth-32 `get` measurement
+above (median 1,629,668 rps, range 1,310,361 to 1,657,359 at 1-minute load 15.1 to 17.1); p99 is
+lower here (median 2,549 us against 9,799 us there). Throughput is below Unix
+`get` depth 32 because TLS record encryption, userland client TLS and connection handover cost
+extra worker CPU (2.25 us versus about 1.17 us per request on Unix in these runs).
+
+### What was not measured
+
+- ReleaseFast builds, `hwpmc` instruction or cycle counts, depth-1 `get` and depths above 1 for
+  writes were not run here.
+- `set_password` throughput, `mix`, large datasets (1,000,000 identities), concurrent
+  read-while-write or read-while-backup loads, and backup/restore durations were not run here
+  (earlier sections cover them on their own baselines).
+- Local `--crypto-cost` and `--credential-crypto` micro-benchmarks were not repeated; the seal,
+  open and hash timings above are cited from those earlier sections.
+- TLS `get` has no 0.2.6 comparison (no TCP listener in 0.2.6) and TLS writes were not run.
+
 ## Credential encryption (0.3.0)
 
 This section reports the implementation benchmark for the design in

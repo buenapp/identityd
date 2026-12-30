@@ -1,6 +1,6 @@
 .{
     .name = .identityd,
-    .version = "0.2.6",
+    .version = "0.3.0",
     .dependencies = .{
         .lmdb = .{
             .url = "https://github.com/nDimensional/zig-lmdb/archive/refs/tags/v0.3.2.tar.gz",

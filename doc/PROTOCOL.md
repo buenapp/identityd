@@ -43,7 +43,8 @@ non-regular config path is refused with `ConfigNotRegularFile` and never blocks 
 shutdown. No other configuration key is reloaded.
 
 To rotate the server certificate and key, replace the `cert` and `key` files with a matching pair
-carrying `serverAuth` EKU and the listener host names, then reload. To rotate a CRL, replace the
+carrying `serverAuth` EKU and the exact URI SAN clients expect via `--tls-server-uri`,
+then reload. To rotate a CRL, replace the
 `crl` file with a fresh CRL satisfying `lastUpdate <= now < nextUpdate`, then reload. Startup and
 reload log each CRL's issuer, `nextUpdate` and remaining time; the daemon warns 7 days before the
 earliest `nextUpdate` (immediately if less remains) and logs an error at expiry. An expired CRL
@@ -424,9 +425,9 @@ marker record itself is later pruned. See Audit expunge for lifecycle semantics.
 
 - Client requirements: the connection must be a Unix socket and its `[client.<name>]` section
   must have `audit_expunge = true` (default `false`) with `uid`. Configuration validation fails
-  startup or SIGHUP reload with `AuditExpungeRequiresUid` (and diag message `audit_expunge = true
-  requires uid`) when `audit_expunge = true` has no `uid`; non-boolean values fail parsing. SIGHUP
-  reloads this boolean together with `audit_read`.
+  startup or SIGHUP reload with `AuditExpungeRequiresUid` (and diag message `[client.<name>]
+  audit_expunge = true requires uid`) when `audit_expunge = true` has no `uid`; non-boolean values
+  fail parsing. SIGHUP reloads this boolean together with `audit_read`.
 - Check order on worker: first transport (`conn.tls != null` or `is_tls`), then permission bit,
   then payload decode, then target id validation. Both TLS refusal and missing Unix permission
   return `err` code `invalid_request` with message `AuditExpungeForbidden`, before any read or
@@ -563,7 +564,7 @@ The server does not send `unknown`.
     read transaction opens) or with an invalid kind, value, range, limit, trailing bytes or
     cursor (`InvalidAuditKind`, `Empty`, `TooLong`, `InvalidUtf8`, `ContainsNul`,
     `AuditInvalidClientName`, `AuditValueNotAllowed`, `AuditRangeInvalid`, `AuditLimitInvalid`,
-    `AuditCursorInvalid`, `AuditCursorPhase`, `AuditCursorBlock`, `AuditCursorSequence`).
+    `AuditCursorInvalid`, `InvalidAuditCursorPhase`, `AuditCursorPhase`, `AuditCursorBlock`, `AuditCursorSequence`).
 - `not_found` and `already_exists`: the store result. A write failure carries the store error
   name: `IdentityNotFound`, `GroupNotFound` or `IdentityDeleted` for `not_found`, and one of
   `IdentityAlreadyExists`, `EmailAlreadyExists`, `GroupAlreadyExists`, `NameAlreadyExists`,

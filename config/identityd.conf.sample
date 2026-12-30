@@ -4,22 +4,25 @@
 # /usr/local/etc/identityd/identityd.conf and uncomment what you change.
 # Lines starting with '#' or ';' are comments. Inline comments are not
 # supported: a '#' or ';' after a value becomes part of the value.
-# Every key below is commented out and shows its built-in default.
+# Every key below is commented out. Comments give defaults and valid ranges;
+# values after '=' can be examples (paths, ports, true permissions) rather
+# than built-in defaults.
 
 [server]
 # Path of the local Unix domain socket.
 # socket = /var/run/identityd/identityd.sock
 # Optional TCP listen address (host:port), an IPv4 literal, bracketed IPv6
-# literal or localhost. Unset by default: no TCP listener, Unix socket only.
+# literal or localhost, with a port from 1 to 65535 (port 0 is rejected).
+# Unset by default: no TCP listener, Unix socket only.
 # Setting it requires [tls] cert, key, client_ca and at least one
 # [client.<name>] cert_uri.
 # listen = 127.0.0.1:7443
 # Event loop worker threads, each with its own connections. Default: the
-# CPUs the process may run on (its cpuset) minus crypto_threads, at least 1.
-# 1 to 256.
+# CPUs the process may run on (its cpuset) minus crypto_threads and, when TCP
+# is enabled, handshake_threads, clamped to 1..256.
 # workers =
-# Threads for CPU-bound crypto (password hashing). Default: CPUs / 4, at
-# least 1. 1 to 64.
+# Threads for CPU-bound crypto (password hashing). Default: CPUs / 4
+# clamped to 1..64. 1 to 64.
 # crypto_threads =
 # Maximum simultaneous connections across the daemon, 1 to 1048576.
 # Unset, it derives from the descriptor limit after a reserve. Explicit
@@ -36,10 +39,10 @@
 # The file stays sparse and grows with the data. Decimal digits with an
 # optional K, M or G suffix, at least 1M.
 # map_size = 64G
-# Most edges a hard delete of an identity or group removes together with
-# the entity (forward and reverse, in the same transaction). An entity with
-# more edges is refused with error code has_edges (7); remove its edges
-# first. 0 to 16384.
+# Most edge entries a hard delete of an identity or group removes together
+# with the entity in one transaction: outgoing plus incoming entries, with
+# a self-loop counted twice. An entity above the limit is refused with error
+# code has_edges (7); remove its edges first. 0 to 16384.
 # delete_edges_max = 1024
 # Most write requests the writer thread commits in one transaction (one
 # disk sync). 1 to 65536.
@@ -49,7 +52,8 @@
 # 64 to 32768.
 # writer_dirty_keys = 16384
 # LMDB reader table slots: threads that may hold a read transaction at once
-# (each worker holds one). Default: 2 * workers + 8. At least workers + 1.
+# (each worker holds one). Default: 2 * workers + 8. Explicit values are 2
+# to 65536 and must be at least workers + 1.
 # max_readers =
 
 [credentials]
@@ -65,7 +69,7 @@
 # Absolute directory for hot backups. It must already exist, be owned by
 # the daemon user, mode 0700, outside the database directory, not contain
 # the credential key file, and have every parent directory searchable by
-# the daemon user. Create the default as root with:
+# the daemon user. Create an example directory as root with:
 #   install -d -o identityd -g identityd -m 0700 /var/db/identityd-backups
 # Backup is disabled when unset. The daemon holds
 # <directory>/.identityd-backup.lock for its lifetime and removes stale
@@ -106,7 +110,7 @@
 # connected on an existing connection, while new handshakes are refused.
 #
 # To rotate the server certificate and key, replace cert and key with a
-# matching pair signed for the listener host name and run
+# matching pair carrying the URI SAN clients expect via --tls-server-uri and run
 # `service identityd reload`. To rotate a CRL, write a fresh CRL file with a
 # valid nextUpdate and reload. Startup and reload log each CRL's issuer,
 # nextUpdate and remaining time; the daemon warns 7 days before the earliest
@@ -131,8 +135,9 @@
 # Handshake threads, each with its own listener. Default: CPUs / 8
 # clamped to 1..8. 1 to 64.
 # handshake_threads =
-# Accepted, unfinished handshakes across all handshake threads. 16 to
-# 8192. Default: 2048.
+# Pool sizing for unfinished handshakes: each handshake thread holds
+# ceil(handshake_queue / handshake_threads) slots. 16 to 8192, default 2048;
+# a thread closes a new accept at once when its own slots are full.
 # handshake_queue = 2048
 # A handshake that does not complete within this many milliseconds is
 # closed. 100 to 60000. Default: 5000.
@@ -159,9 +164,9 @@
 # iterations = 4096
 
 # One [client.<name>] section per authorized client. Uncomment a
-# [client.<name>] section together with at least one of its keys. At least
-# one uid must be configured: without it the Unix socket refuses every
-# peer and the daemon refuses to start.
+# [client.<name>] section together with cert_uri or uid (at least one is
+# required). At least one uid must be configured: without it the Unix
+# socket refuses every peer and the daemon refuses to start.
 # A Unix peer whose effective user id matches uid is identified as that
 # client. A TLS client must present a certificate with exactly one URI SAN
 # equal to cert_uri (identityd:client/<name>) and containing clientAuth EKU.

@@ -544,7 +544,7 @@ microseconds per operation, medians with minimum..maximum over three runs:
 
 The maximum AAD length is 246 bytes rather than 77; about 11 extra Poly1305 blocks, below the run
 spread. Throughput at 4096 bytes is about 230-285 MiB/s; fixed overhead dominates small records.
-Current ReleaseSafe figures in [doc/BENCHMARKS.md](../BENCHMARKS.md) (0.2.6): `get` about 1.00 us
+ReleaseSafe figures measured on 0.2.6 in [doc/BENCHMARKS.md](../BENCHMARKS.md): `get` about 1.00 us
 daemon CPU per request at depth 32; TOTP verify about 2.0 us; SCRAM verify about 2.7 ms;
 Argon2id verify about 59 ms; writer group commit about 43k-50k writes/s at depth 32.
 
