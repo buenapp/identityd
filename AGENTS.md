@@ -4,8 +4,9 @@ Maintainers: if `AGENTS.local.md` exists next to this file, read it before
 changing anything. It is not tracked and holds environment-specific hosts and
 workflow.
 
-This repository is public. Keep internal hosts, paths, credentials and session
-details out of code, documents, commits and pull requests.
+The source in this repository is published. Keep internal hosts, paths,
+credentials and session details out of code, documents, commits and pull
+requests.
 
 ## Toolchain and checks
 
@@ -26,9 +27,11 @@ details out of code, documents, commits and pull requests.
 
 ## Rules
 
-- `doc/ARCHITECTURE.md`, `doc/PROTOCOL.md`, `doc/SCHEMA.md` and `doc/design/`
-  describe current behavior. A change in behavior updates them in the same pull
-  request.
+- `doc/OPERATIONS.md`, `doc/ARCHITECTURE.md`, `doc/PROTOCOL.md`,
+  `doc/SCHEMA.md` and `doc/design/` describe current behavior. A change in
+  behavior updates them in the same pull request.
+- `README.md` stays short: overview, build, quick start, tests and links.
+  Operator reference goes in `doc/OPERATIONS.md`.
 - Comments and documents say what is true now, briefly, without history.
 - Nothing blocks an event-loop thread: commits, disk syncs, file reads and
   password cryptography run on their own threads.

@@ -1264,8 +1264,8 @@ Databases were preloaded once per size with
 `identityd-bench --preload N --passwords P --totp T --requests 1 --workload get`: 100,000
 identities with 100 passwords and 200 TOTP credentials; 1,000,000 identities with 1,000
 passwords and 2,000 TOTP credentials for backups, get, write tail and phase probes; and a second
-1,000,000 identity database with 100,000 passwords and 200,000 TOTP credentials for the README
-restore times and the cancellation and growth runs. The preload daemon used Argon2id 8 KiB and
+1,000,000 identity database with 100,000 passwords and 200,000 TOTP credentials for the
+[OPERATIONS.md](OPERATIONS.md#backup-and-restore) restore times and the cancellation and growth runs. The preload daemon used Argon2id 8 KiB and
 one iteration with SCRAM 4096. Measured runs used `--preload-mode existing`. All healthy
 benchmark runs reported `errors=0` and `err_internal=0`; all backups, checks and restores exited 0.
 
@@ -1829,7 +1829,7 @@ Unpatched LMDB 0.9.31 checks (raw C probe and tools against a copy of the 100,00
 Times rise on a loaded host: at load average 8 to 10, full 1,000,000-identity backups took 6.2,
 6.7 and 8.1 s, above the 6 s target, and check and restore times also increase with host load.
 
-Two preloads are reported. The larger database, used for the README times, was preloaded with
+Two preloads are reported. The larger database, used for the OPERATIONS.md times, was preloaded with
 1,000,000 identities and `--passwords 100000 --totp 200000`. Its `data.mdb` is 734,793,728 bytes
 with SHA-256 `dc4ca93befe5f750845d085a07541f663be866d09b0bb14e455feb3cb65d7254` and manifest
 126 bytes. Every check and restore reported `identities=1015626 identity_idx=3031252 groups=0
