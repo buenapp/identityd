@@ -907,6 +907,102 @@ if [ ! -e "$SECOND_PIDFILE" ]; then
 else
     fail "startup failure removes its pid file" "pid file remains"
 fi
+
+# TLS listener port held by an unrelated plain TCP listener (no port sharing):
+# must fail on the TLS step naming the TLS address, not the Unix socket.
+TLSC_DIR="$WORKDIR/tls-port-conflict"
+TLSC_SOCK="$TLSC_DIR/s.sock"
+TLSC_PIDFILE="$TLSC_DIR/identityd.pid"
+TLSC_LOG="$TLSC_DIR/daemon.log"
+TLSC_PORTFILE="$TLSC_DIR/port"
+mkdir -p "$TLSC_DIR/db"
+sh "$SCRIPT_DIR/pki/gen.sh" "$TLSC_DIR/pki" smoke
+cat "$TLSC_DIR/pki/server.pem" "$TLSC_DIR/pki/ca-issuing.pem" > "$TLSC_DIR/pki/server-chain.pem"
+
+TLS_PID=
+python3 - "$TLSC_PORTFILE" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[1], "w") as f:
+    f.write(str(s.getsockname()[1]))
+    f.flush()
+time.sleep(60)
+PY
+TLS_PID=$!
+TLSC_HOLDER_PID=$TLS_PID
+try=0
+while [ "$try" -lt 100 ] && [ ! -s "$TLSC_PORTFILE" ]; do
+    sleep 0.05
+    try=$((try + 1))
+done
+TLSC_PORT=$(cat "$TLSC_PORTFILE" 2>/dev/null || echo "")
+TLSC_TARGET="127.0.0.1:$TLSC_PORT"
+
+cat > "$TLSC_DIR/identityd.conf" <<EOF
+[server]
+socket = $TLSC_SOCK
+listen = $TLSC_TARGET
+workers = 1
+[credentials]
+key_file = $KEY_UMASK077
+[database]
+path = $TLSC_DIR/db
+[tls]
+cert = $TLSC_DIR/pki/server-chain.pem
+key = $TLSC_DIR/pki/server.key
+client_ca = $TLSC_DIR/pki/ca-issuing.pem
+ktls = prefer
+handshake_threads = 1
+[client.smoke]
+uid = $(id -u)
+cert_uri = identityd:client/smoke
+EOF
+
+TLSC_ALIVE=1
+if [ -n "$TLSC_PORT" ] && kill -0 "$TLSC_HOLDER_PID" 2>/dev/null; then
+    "$IDENTITYD" --config "$TLSC_DIR/identityd.conf" --pid-file "$TLSC_PIDFILE" >"$TLSC_LOG" 2>&1 &
+    TLSC_DAEMON_PID=$!
+    TLSC_ALIVE=1
+    try=0
+    while [ "$try" -lt 100 ]; do
+        if ! kill -0 "$TLSC_DAEMON_PID" 2>/dev/null; then
+            TLSC_ALIVE=0
+            break
+        fi
+        sleep 0.05
+        try=$((try + 1))
+    done
+    if [ "$TLSC_ALIVE" -eq 1 ]; then
+        kill -KILL "$TLSC_DAEMON_PID" 2>/dev/null
+        wait "$TLSC_DAEMON_PID" 2>/dev/null || true
+        TLSC_RC=0
+    else
+        if wait "$TLSC_DAEMON_PID"; then TLSC_RC=0; else TLSC_RC=$?; fi
+    fi
+else
+    TLSC_RC=0
+fi
+
+kill -TERM "$TLSC_HOLDER_PID" 2>/dev/null || true
+wait "$TLSC_HOLDER_PID" 2>/dev/null || true
+TLS_PID=
+
+if [ -n "$TLSC_PORT" ] && [ "$TLSC_ALIVE" -eq 0 ] && [ "$TLSC_RC" -ne 0 ]; then
+    pass "TLS port held by another program daemon exits nonzero"
+else
+    fail "TLS port held by another program daemon exits nonzero" "rc=$TLSC_RC alive=$TLSC_ALIVE port=$TLSC_PORT"
+fi
+TLSC_LOG_TEXT=$(cat "$TLSC_LOG" 2>/dev/null || echo "")
+assert_contains "TLS port conflict log names TLS address as already in use" "$TLSC_LOG_TEXT" "TLS address $TLSC_TARGET is already in use"
+assert_not_contains "TLS port conflict log does not claim another instance" "$TLSC_LOG_TEXT" "another instance is listening"
+assert_not_contains "TLS port conflict log does not blame Unix socket" "$TLSC_LOG_TEXT" "$TLSC_SOCK"
+if [ ! -e "$TLSC_PIDFILE" ]; then
+    pass "TLS port conflict failure removes its pid file"
+else
+    fail "TLS port conflict failure removes its pid file" "pid file remains"
+fi
 run_idctl getuser nonexistent
 assert_status "first instance still answers status" "$RC" 1
 assert_contains "first instance still answers" "$OUT" "not found"
@@ -1191,6 +1287,72 @@ else
     assert_contains "idctl TLS audit expunge names refusal" "$OUT" "AuditExpungeForbidden"
     assert_not_contains "idctl TLS audit expunge reached the server" "$OUT" "confirmation"
 fi
+
+# Second daemon of the same user with its own socket and database on the same
+# TLS port: refuses to start naming the TLS address, removes its pid file, and
+# leaves the first daemon answering over TLS.
+TLSC2_DIR="$TLS_DIR/second-tls-port"
+TLSC2_SOCK="$TLSC2_DIR/s.sock"
+TLSC2_PIDFILE="$TLSC2_DIR/identityd.pid"
+TLSC2_LOG="$TLSC2_DIR/daemon.log"
+TLSC2_CONFIG="$TLSC2_DIR/identityd.conf"
+mkdir -p "$TLSC2_DIR/db"
+cat > "$TLSC2_CONFIG" <<EOF
+[server]
+socket = $TLSC2_SOCK
+listen = $TLS_TARGET
+workers = 1
+[credentials]
+key_file = $KEY_UMASK077
+[database]
+path = $TLSC2_DIR/db
+[tls]
+cert = $TLS_PKI/server-chain.pem
+key = $TLS_PKI/server.key
+client_ca = $TLS_CA
+ktls = prefer
+handshake_threads = 1
+[client.smoke]
+uid = $(id -u)
+cert_uri = identityd:client/smoke
+EOF
+
+"$IDENTITYD" --config "$TLSC2_CONFIG" --pid-file "$TLSC2_PIDFILE" >"$TLSC2_LOG" 2>&1 &
+TLSC2_PID=$!
+TLSC2_ALIVE=1
+try=0
+while [ "$try" -lt 100 ]; do
+    if ! kill -0 "$TLSC2_PID" 2>/dev/null; then
+        TLSC2_ALIVE=0
+        break
+    fi
+    sleep 0.05
+    try=$((try + 1))
+done
+if [ "$TLSC2_ALIVE" -eq 1 ]; then
+    kill -KILL "$TLSC2_PID" 2>/dev/null || true
+    wait "$TLSC2_PID" 2>/dev/null || true
+    TLSC2_RC=0
+else
+    if wait "$TLSC2_PID"; then TLSC2_RC=0; else TLSC2_RC=$?; fi
+fi
+
+if [ "$TLSC2_ALIVE" -eq 0 ] && [ "$TLSC2_RC" -ne 0 ]; then
+    pass "second daemon on used TLS port exits nonzero"
+else
+    fail "second daemon on used TLS port exits nonzero" "rc=$TLSC2_RC alive=$TLSC2_ALIVE"
+fi
+TLSC2_LOG_TEXT=$(cat "$TLSC2_LOG" 2>/dev/null || echo "")
+assert_contains "second daemon on used TLS port names TLS address in use" "$TLSC2_LOG_TEXT" "TLS address $TLS_TARGET is already in use"
+assert_not_contains "second daemon TLS conflict does not blame Unix socket" "$TLSC2_LOG_TEXT" "$TLSC2_SOCK"
+if [ ! -e "$TLSC2_PIDFILE" ]; then
+    pass "second daemon TLS conflict removes its pid file"
+else
+    fail "second daemon TLS conflict removes its pid file" "pid file remains"
+fi
+run_idctl_tls getuser "$TLS_USER_ID"
+assert_status "first TLS daemon still answers over TLS after conflict" "$RC" 0
+assert_contains "first TLS daemon still returns user after conflict" "$OUT" "display_name: TLS User"
 
 if [ -n "$TLS_PID" ]; then
     if kill -0 "$TLS_PID" 2>/dev/null; then

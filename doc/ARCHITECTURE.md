@@ -199,6 +199,14 @@ sequenceDiagram
     Note over S: an abandoned sink keeps only process-lifetime service memory, its descriptors and the backup directory lock; it cleans its staging directory when storage returns
 ```
 
+If listening or a later `listen` step fails, the daemon exits non-zero and removes its pid file. A
+live Unix socket conflict logs `another instance is listening on <socket>` and other Unix socket
+open errors log `listening on <socket> failed: <error>`. A TLS listener error names the
+configured TLS address: `TLS address <addr> is already in use` on address in use (without
+assuming another identityd), otherwise `listening on TLS address <addr> failed: <error>`.
+Failures in other steps (`writer`, crypto pool, backup coordinator, TLS reload thread, audit
+reload thread, Unix socket registration) name the step and error without an address.
+
 ## 3. Execution model
 
 ### 3.1 The event loops
@@ -223,7 +231,17 @@ the queue drains, and a client or load generator must retry. Deployments that ex
 reconnect storms raise `kern.ipc.soacceptqueue`.
 
 **Handshake threads.** Each handshake thread runs its own born event port with one balanced TCP
-listener (`SO_REUSEPORT_LB`) and one deadline timer for its oldest pending handshake. A readable
+listener (`SO_REUSEPORT_LB`) and one deadline timer for its oldest pending handshake. Before any
+of these listeners bind, `Pool.init` claims the configured address with a guard TCP socket
+(`PortClaim`): it binds the guard with `SO_REUSEADDR` only, sets `SO_REUSEPORT_LB` on the bound
+guard (which never listens), binds and listens every thread listener on the guard's bound
+address (settling one port when port 0 is configured), and closes the guard after all thread
+listeners are bound and on every error path. A second guard for the same address and port fails
+`bind` with `AddressInUse` whether the address is held by another guard or by bound listeners,
+so a second pool or daemon cannot join a running pool's `SO_REUSEPORT_LB` group. `SO_REUSEADDR`
+on the guard lets a restart bind while old connections are closing. This holds for IPv4 and IPv6.
+A guard bind for an address not assigned to the host returns `AddressNotAvailable`. Once bound,
+the thread listeners are unaffected by closing the guard. A readable
 listener drains accepts to `EAGAIN`; each descriptor gets a slot from the thread's share of
 `handshake_queue`, reserves the daemon-wide TLS and total connection counters, locks the shared
 TLS configuration for one reference, creates the `SSL` and copies the immutable fields into the

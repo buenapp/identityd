@@ -52,6 +52,11 @@ idctl --tls identityd.example:9443 \
   getuser user:example
 ```
 
+Each instance needs its own TLS address or port: a second instance binding the same address and
+port refuses to start and logs `TLS address <addr> is already in use`. This is not covered for
+wildcard overlap: `0.0.0.0:<port>` and a specific address on the same port are different
+addresses to the kernel, and the instance on the specific address gets its connections.
+
 `--socket` and every TLS option are mutually exclusive. `--tls-crl` optionally enables server
 certificate revocation checks. `--connect-timeout-ms`, `--handshake-timeout-ms` and
 `--reply-timeout-ms` override the defaults 5000, 5000 and 30000. The library exposes the same

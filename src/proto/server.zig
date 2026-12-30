@@ -249,6 +249,18 @@ pub const Stats = struct {
 // Daemon
 // ============================================================================
 
+/// Startup step in `listen` where a failure occurred.
+pub const ListenStep = enum {
+    unix_socket,
+    writer,
+    crypto_pool,
+    backup_coordinator,
+    tls_listener,
+    tls_reload,
+    audit_reload,
+    unix_socket_register,
+};
+
 pub fn Daemon(comptime Backend: type) type {
     return struct {
         const Self = @This();
@@ -272,6 +284,8 @@ pub fn Daemon(comptime Backend: type) type {
 
         listener: ?born.socket.Listener = null,
         tls_pool: ?tls_listener.Pool = null,
+        /// Last startup step entered by `listen`; read after a `listen` error.
+        listen_step: ListenStep = .unix_socket,
         handlers_installed: bool = false,
 
         /// Per-config-client audit_read permission bits (0 or 1), atomic so
@@ -550,6 +564,7 @@ pub fn Daemon(comptime Backend: type) type {
         /// a stale socket is replaced, a live listener is AddressInUse and a
         /// non-socket file is never unlinked.
         pub fn listen(self: *Self) !void {
+            self.listen_step = .unix_socket;
             var listener = try born.socket.Listener.openUnix(
                 self.allocator,
                 self.options.socket_path,
@@ -563,15 +578,19 @@ pub fn Daemon(comptime Backend: type) type {
                 self.tls_pool = null;
             };
 
+            self.listen_step = .writer;
             try self.writer_core.start();
             self.writer_started = true;
             errdefer self.stopWriter();
+            self.listen_step = .crypto_pool;
             try self.pool.start(self.options.crypto_threads);
             self.pool_started = true;
+            self.listen_step = .backup_coordinator;
             try self.backup.startCoordinator();
             errdefer self.backup.stopCoordinator();
 
             if (self.options.listen) |listen_addr| {
+                self.listen_step = .tls_listener;
                 const runtime = self.options.tls_runtime.?;
                 const pool = try tls_listener.Pool.init(self.allocator, .{
                     .listen = listen_addr,
@@ -592,6 +611,7 @@ pub fn Daemon(comptime Backend: type) type {
                 });
                 self.tls_pool = pool;
                 try self.tls_pool.?.start();
+                self.listen_step = .tls_reload;
                 try runtime.start(&self.ep);
                 log.info("listening for TLS on {s} with {d} handshake threads, up to {d} TLS connections", .{
                     listen_addr,
@@ -601,8 +621,10 @@ pub fn Daemon(comptime Backend: type) type {
             }
 
             if (builtin.is_test and self.options.fail_register_for_test) {
+                self.listen_step = .unix_socket_register;
                 return error.TestRegisterFailed;
             }
+            self.listen_step = .audit_reload;
             if (self.audit_reload_ep != null and self.audit_reload_thread == null) {
                 self.audit_reload_stop.store(false, .release);
                 self.audit_reload_thread = try std.Thread.spawn(
@@ -612,6 +634,7 @@ pub fn Daemon(comptime Backend: type) type {
                 );
             }
             errdefer self.stopAuditReload();
+            self.listen_step = .unix_socket_register;
             try listener.register(&self.ep, udata(UD_LISTENER));
             self.listener = listener;
             log.info("listening on {s} with {d} workers, up to {d} connections", .{
@@ -3764,6 +3787,66 @@ test "failed Unix listener registration stops the handshake pool" {
     try testing.expectError(error.TestRegisterFailed, daemon.listen());
     try testing.expect(daemon.tls_pool == null);
     daemon.deinit();
+    try testing.expectEqual(baseline_fds, countOpenFds());
+}
+
+test "TLS listener address in use from plain TCP holder fails TLS step and cleans up" {
+    // Plain TCP listener on loopback port 0 without port sharing options.
+    const held = try openRelayListener();
+    defer posix.close(held.fd);
+
+    var test_alloc = PoisonAllocator.init(testing.allocator);
+    defer test_alloc.deinit();
+    const alloc = test_alloc.allocator();
+    var pki = try TestPki.init(alloc);
+    defer pki.deinit();
+    var config = try testTlsConfig(alloc, &pki, .prefer, "ca-issuing.pem");
+    defer config.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try backend_mod.testTmpPath(&tmp, &buf, "s.sock");
+    var db = try MemoryBackend.open("", .{ .namespaces = &NAMESPACES });
+    defer db.close();
+    try initTestAuditState(&db);
+    var tls_addr_buf: [64]u8 = undefined;
+    const tls_addr = try std.fmt.bufPrint(&tls_addr_buf, "127.0.0.1:{d}", .{held.port});
+    const clients = [_]UidClient{.{ .uid = @intCast(std.posix.geteuid()), .index = 0 }};
+    const baseline_fds = countOpenFds();
+    var runtime = try tls_reload.Runtime.initBorrowed(alloc, &config);
+    defer runtime.deinit();
+
+    var daemon: Daemon(MemoryBackend) = undefined;
+    try daemon.init(testing.allocator, &db, .{
+        .socket_path = path,
+        .clients = &clients,
+        .client_names = &.{"test"},
+        .listen = tls_addr,
+        .tls_runtime = &runtime,
+        .handshake_threads = 1,
+        .handshake_queue = 16,
+        .max_tls_connections = 4,
+        .workers = 1,
+        .max_connections = 4,
+        .crypto_threads = 1,
+        .argon2 = TEST_ARGON2,
+        .scram_iterations = TEST_SCRAM_ITERATIONS,
+        .ring = testCredentialRing(),
+    });
+    var deinit_done = false;
+    defer if (!deinit_done) daemon.deinit();
+
+    try testing.expectError(error.AddressInUse, daemon.listen());
+    try testing.expectEqual(ListenStep.tls_listener, daemon.listen_step);
+    try testing.expect(daemon.tls_pool == null);
+    try testing.expect(!daemon.writer_started);
+    try testing.expectEqual(@as(usize, 0), daemon.threads_started);
+    try testing.expect(daemon.audit_reload_thread == null);
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(path, .{}));
+
+    daemon.deinit();
+    deinit_done = true;
+    try testing.expectError(error.FileNotFound, std.fs.cwd().access(path, .{}));
     try testing.expectEqual(baseline_fds, countOpenFds());
 }
 

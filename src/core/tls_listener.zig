@@ -3,7 +3,10 @@
 //! The TCP side of the mTLS listener. Each handshake thread owns one balanced
 //! TCP listener (`SO_REUSEPORT_LB`) and does the accept, the non-blocking
 //! TLS handshake and the client authorization there, off the worker event
-//! loops. An authorized connection is handed to a worker through the
+//! loops. Before they bind, `Pool.init` claims the address with a `SO_REUSEADDR`
+//! guard socket (then given `SO_REUSEPORT_LB` after bind) so two pools cannot
+//! share a port across processes; the guard closes once all listeners are bound.
+//! An authorized connection is handed to a worker through the
 //! completion ring; workers never accept TCP connections.
 //!
 //! ## Event model
@@ -49,8 +52,15 @@ pub const PoolError = error{
     InvalidThreads,
     InvalidHandshakeQueue,
     InvalidListen,
-    ListenFailed,
     OutOfMemory,
+    AddressInUse,
+    AddressNotAvailable,
+    AccessDenied,
+    Unsupported,
+    NameTooLong,
+    PathNotASocket,
+    SocketError,
+    SystemResources,
 };
 
 const WaitError = @typeInfo(@typeInfo(@TypeOf(born.EvPort.wait)).@"fn".return_type.?)
@@ -240,6 +250,76 @@ const Shared = struct {
     }
 };
 
+/// TCP address claim held while the pool's balanced listeners bind. Bound
+/// with `SO_REUSEADDR` only so a restart succeeds while old connections are
+/// closing, then given `SO_REUSEPORT_LB` after `bind`; it never listens.
+/// A second guard on the same address fails `bind` with `AddressInUse`, and
+/// after the guard closes the bound thread listeners keep holding the port.
+const PortClaim = struct {
+    fd: posix.fd_t,
+    addr: born.socket.Address,
+
+    pub fn init(addr: born.socket.Address) PoolError!PortClaim {
+        const fd = posix.socket(addr.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch |err|
+            return mapClaimSocketError(err);
+        errdefer posix.close(fd);
+        const one: c_int = 1;
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch |err|
+            return mapClaimSockOptError(err);
+        posix.bind(fd, @ptrCast(&addr.any), addr.getOsSockLen()) catch |err|
+            return mapClaimBindError(err);
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT_LB, std.mem.asBytes(&one)) catch |err|
+            return mapClaimSockOptError(err);
+        var bound: born.socket.Address = undefined;
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        posix.getsockname(fd, @ptrCast(&bound.any), &len) catch |err|
+            return mapClaimSockNameError(err);
+        return .{ .fd = fd, .addr = bound };
+    }
+
+    pub fn close(self: *PortClaim) void {
+        if (self.fd >= 0) posix.close(self.fd);
+        self.fd = -1;
+    }
+};
+
+fn mapClaimSocketError(err: posix.SocketError) PoolError {
+    return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => error.SystemResources,
+        error.AddressFamilyNotSupported, error.ProtocolFamilyNotAvailable, error.ProtocolNotSupported, error.SocketTypeNotSupported => error.Unsupported,
+        error.Unexpected => error.SocketError,
+    };
+}
+
+fn mapClaimSockOptError(err: posix.SetSockOptError) PoolError {
+    return switch (err) {
+        error.SystemResources => error.SystemResources,
+        error.PermissionDenied => error.AccessDenied,
+        error.InvalidProtocolOption, error.OperationNotSupported, error.NoDevice => error.Unsupported,
+        error.AlreadyConnected, error.TimeoutTooBig, error.NetworkSubsystemFailed, error.FileDescriptorNotASocket, error.SocketNotBound, error.Unexpected => error.SocketError,
+    };
+}
+
+fn mapClaimBindError(err: posix.BindError) PoolError {
+    return switch (err) {
+        error.AddressInUse => error.AddressInUse,
+        error.AddressNotAvailable => error.AddressNotAvailable,
+        error.AccessDenied => error.AccessDenied,
+        error.NameTooLong => error.NameTooLong,
+        error.SystemResources => error.SystemResources,
+        error.AddressFamilyNotSupported => error.Unsupported,
+        error.SymLinkLoop, error.FileNotFound, error.NotDir, error.ReadOnlyFileSystem, error.NetworkSubsystemFailed, error.FileDescriptorNotASocket, error.AlreadyBound, error.Unexpected => error.SocketError,
+    };
+}
+
+fn mapClaimSockNameError(err: posix.GetSockNameError) PoolError {
+    return switch (err) {
+        error.SystemResources => error.SystemResources,
+        error.NetworkSubsystemFailed, error.SocketNotBound, error.FileDescriptorNotASocket, error.Unexpected => error.SocketError,
+    };
+}
+
 pub const Pool = struct {
     alloc: std.mem.Allocator,
     shared: *Shared,
@@ -250,7 +330,13 @@ pub const Pool = struct {
     pub fn init(allocator: std.mem.Allocator, options: Options) PoolError!Pool {
         if (options.threads == 0 or options.threads > 64) return error.InvalidThreads;
         if (options.handshake_queue == 0) return error.InvalidHandshakeQueue;
-        var addr = parseListen(options.listen) orelse return error.InvalidListen;
+        const parsed_addr = parseListen(options.listen) orelse return error.InvalidListen;
+        // Claim the address before any listener binds and close the guard
+        // only after every listener is bound (and on every error path).
+        // For port 0 the guard's bound address fixes one port for all threads.
+        var claim = try PortClaim.init(parsed_addr);
+        defer claim.close();
+        const addr = claim.addr;
 
         const threads = try allocator.alloc(HandshakeThread, options.threads);
         errdefer allocator.free(threads);
@@ -274,14 +360,17 @@ pub const Pool = struct {
         errdefer for (threads[0..initialized]) |*t| t.deinit();
 
         for (threads, 0..) |*t, i| {
-            t.init(allocator, options, shared, addr, @intCast(i), per_thread) catch |err| {
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.ListenFailed;
+            t.init(allocator, options, shared, addr, @intCast(i), per_thread) catch |err| switch (err) {
+                error.AddressInUse => return error.AddressInUse,
+                error.AccessDenied => return error.AccessDenied,
+                error.SocketError => return error.SocketError,
+                error.Unsupported => return error.Unsupported,
+                error.NameTooLong => return error.NameTooLong,
+                error.PathNotASocket => return error.PathNotASocket,
+                error.SystemResources => return error.SystemResources,
+                error.OutOfMemory => return error.OutOfMemory,
             };
             initialized += 1;
-            if (i == 0) {
-                // With port 0, every listener shares the port the first bound.
-                addr = t.listener.localAddress() catch return error.ListenFailed;
-            }
         }
         return .{
             .alloc = allocator,
@@ -2227,4 +2316,529 @@ test "a listener event error fails the handshake step" {
     thread.listener.close();
     thread.listener_open = false;
     try testing.expectError(error.ListenerError, thread.step());
+}
+
+fn countOpenTestFds() usize {
+    var count: usize = 0;
+    var fd: posix.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (std.c.fcntl(fd, posix.F.GETFD, @as(c_int, 0)) >= 0) count += 1;
+    }
+    return count;
+}
+
+fn poolTestOptions(
+    configs: *tls.SharedConfig,
+    counters: *TestCounters,
+    handover: Handover,
+    listen: []const u8,
+    threads: u16,
+) Options {
+    return .{
+        .listen = listen,
+        .tls_configs = configs,
+        .threads = threads,
+        .handshake_queue = 16,
+        .handshake_timeout_ms = 5000,
+        .max_connections = 128,
+        .max_tls_connections = 128,
+        .tls_connections = &counters.tls,
+        .total_connections = &counters.total,
+        .all_closes = &counters.closes,
+        .paused_listeners = &counters.paused,
+        .daemon_ep = &counters.daemon_ep,
+        .handover = handover,
+    };
+}
+
+const TestClientHandle = struct {
+    fd: posix.fd_t,
+    client: *tls.TestClient,
+
+    fn close(self: *TestClientHandle) void {
+        self.client.destroy();
+        posix.close(self.fd);
+        self.fd = -1;
+    }
+};
+
+fn handshakeTestClient(
+    alloc: std.mem.Allocator,
+    target: std.net.Address,
+    client_cert: []const u8,
+    client_key: []const u8,
+) !TestClientHandle {
+    const fd = try posix.socket(target.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer posix.close(fd);
+    try posix.connect(fd, &target.any, target.getOsSockLen());
+    try setNonblocking(fd);
+    const client = try tls.TestClient.init(alloc, fd, client_cert, client_key, TLS13, TLS13);
+    errdefer client.destroy();
+    const deadline = std.time.milliTimestamp() + wait_timeout_ms;
+    while (!client.done and std.time.milliTimestamp() < deadline) {
+        _ = try client.step();
+    }
+    if (!client.done) return error.HandshakeTimedOut;
+    return .{ .fd = fd, .client = client };
+}
+
+fn waitPoolHandovers(pool: *const Pool, want: u64) bool {
+    const end = std.time.milliTimestamp() + wait_timeout_ms;
+    while (pool.aggregateStats().handovers < want) {
+        if (std.time.milliTimestamp() >= end) return false;
+        std.Thread.yield() catch |err| switch (err) {
+            error.SystemCannotYield => {},
+        };
+    }
+    return true;
+}
+
+fn closeHandedConn(conn: *tls.ServerConn, counters: *TestCounters) void {
+    posix.close(conn.fd);
+    conn.destroy();
+    _ = counters.tls.fetchSub(1, .monotonic);
+    _ = counters.total.fetchSub(1, .monotonic);
+}
+
+const MultiSink = struct {
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    conns: [128]?*tls.ServerConn = @splat(null),
+    count: usize = 0,
+
+    fn push(ctx: *anyopaque, conn: *tls.ServerConn) bool {
+        const self: *MultiSink = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.count >= self.conns.len) return false;
+        self.conns[self.count] = conn;
+        self.count += 1;
+        self.cond.broadcast();
+        return true;
+    }
+
+    fn waitForCount(self: *MultiSink, want: usize) bool {
+        const end = std.time.milliTimestamp() + wait_timeout_ms;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.count < want) {
+            const remaining_ms = end - std.time.milliTimestamp();
+            if (remaining_ms <= 0) return false;
+            const ns: u64 = @intCast(remaining_ms * std.time.ns_per_ms);
+            self.cond.timedWait(&self.mutex, ns) catch |err| switch (err) {
+                error.Timeout => continue,
+            };
+        }
+        return true;
+    }
+
+    fn take(self: *MultiSink, index: usize) ?*tls.ServerConn {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (index >= self.count) return null;
+        const conn = self.conns[index].?;
+        self.count -= 1;
+        self.conns[index] = self.conns[self.count];
+        self.conns[self.count] = null;
+        return conn;
+    }
+
+    fn releaseAll(self: *MultiSink, counters: *TestCounters) void {
+        while (self.take(0)) |conn| closeHandedConn(conn, counters);
+    }
+};
+
+fn testCertPaths(alloc: std.mem.Allocator, tmp: *testing.TmpDir) ![2][]u8 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pki_dir = try tmp.dir.realpath(".", &path_buf);
+    return .{
+        try std.fs.path.join(alloc, &.{ pki_dir, "client.pem" }),
+        try std.fs.path.join(alloc, &.{ pki_dir, "client.key" }),
+    };
+}
+
+test "port claim refuses a second claim on the same address and releases cleanly" {
+    const addr = born.socket.Address.parseIp4("127.0.0.1", 0) catch unreachable;
+    var first = try PortClaim.init(addr);
+    try testing.expect(addressPort(first.addr) != 0);
+
+    const bound = first.addr;
+    try testing.expectError(error.AddressInUse, PortClaim.init(bound));
+    try testing.expectError(error.AddressNotAvailable, PortClaim.init(born.socket.Address.parseIp4("192.0.2.1", 0) catch unreachable));
+
+    first.close();
+    try testing.expectEqual(@as(posix.fd_t, -1), first.fd);
+    var second = try PortClaim.init(bound);
+    second.close();
+}
+
+test "second pool on a claimed TLS address fails address in use and starts after first stops" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+    const cert_paths = try testCertPaths(alloc, &tmp);
+    defer alloc.free(cert_paths[0]);
+    defer alloc.free(cert_paths[1]);
+
+    var counters1 = try TestCounters.init();
+    defer counters1.deinit();
+    var counters2 = try TestCounters.init();
+    defer counters2.deinit();
+    var sink1 = MultiSink{};
+    defer sink1.releaseAll(&counters1);
+    var sink2 = MultiSink{};
+    defer sink2.releaseAll(&counters2);
+
+    const fds_before = countOpenTestFds();
+    var pool1 = try Pool.init(alloc, poolTestOptions(&configs, &counters1, .{ .push = MultiSink.push, .ctx = &sink1 }, "127.0.0.1:0", 2));
+    var pool1_live = true;
+    defer if (pool1_live) pool1.deinit();
+    for (pool1.threads) |*t| {
+        try testing.expectEqual(pool1.port(), t.listenerPort());
+    }
+    try pool1.start();
+    const port = pool1.port();
+
+    var listen_buf: [32]u8 = undefined;
+    const listen_str = try std.fmt.bufPrint(&listen_buf, "127.0.0.1:{d}", .{port});
+
+    // With the first pool running, a second pool on its address fails at init
+    // and leaves no descriptors behind.
+    const fds_with_pool1 = countOpenTestFds();
+    try testing.expectError(error.AddressInUse, Pool.init(alloc, poolTestOptions(&configs, &counters2, .{ .push = MultiSink.push, .ctx = &sink2 }, listen_str, 1)));
+    try testing.expectEqual(fds_with_pool1, countOpenTestFds());
+
+    // The first pool still accepts and completes TLS handshakes.
+    const target = try std.net.Address.parseIp4("127.0.0.1", port);
+    var hs1: [2]TestClientHandle = undefined;
+    for (&hs1) |*h| h.* = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    try testing.expect(sink1.waitForCount(2));
+    try testing.expect(waitPoolHandovers(&pool1, 2));
+    for (&hs1) |*h| h.close();
+    sink1.releaseAll(&counters1);
+    const s1 = pool1.aggregateStats();
+    try testing.expectEqual(@as(u64, 2), s1.handshakes);
+    try testing.expectEqual(@as(u64, 2), s1.handovers);
+
+    // Once the first pool is stopped and deinitialized, the second starts on it.
+    pool1.stop();
+    pool1.deinit();
+    pool1_live = false;
+    try testing.expectEqual(fds_before, countOpenTestFds());
+
+    var pool2 = try Pool.init(alloc, poolTestOptions(&configs, &counters2, .{ .push = MultiSink.push, .ctx = &sink2 }, listen_str, 1));
+    defer pool2.deinit();
+    try pool2.start();
+    try testing.expectEqual(port, pool2.port());
+    var h2 = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    try testing.expect(sink2.waitForCount(1));
+    try testing.expect(waitPoolHandovers(&pool2, 1));
+    h2.close();
+    sink2.releaseAll(&counters2);
+    try testing.expectEqual(@as(u64, 1), pool2.aggregateStats().handovers);
+}
+
+const PoolRaceGate = struct {
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    generation: usize = 0,
+    arrived: usize = 0,
+
+    fn barrier(self: *PoolRaceGate) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const gen = self.generation;
+        self.arrived += 1;
+        if (self.arrived == 2) {
+            self.arrived = 0;
+            self.generation += 1;
+            self.cond.broadcast();
+        } else {
+            while (self.generation == gen) self.cond.wait(&self.mutex);
+        }
+    }
+};
+
+fn raceDummyPush(_: *anyopaque, _: *tls.ServerConn) bool {
+    return false;
+}
+
+const PoolRaceCtx = struct {
+    gate: PoolRaceGate = .{},
+    listen: []const u8,
+    configs: *tls.SharedConfig,
+    first_done: std.atomic.Value(u32) = .init(0),
+};
+
+const race_sim_rounds = 200;
+const race_ordered_rounds = 100;
+const race_total_rounds = race_sim_rounds + 2 * race_ordered_rounds;
+
+fn racePoolThread(ctx: *PoolRaceCtx, worker_idx: usize, counters: *TestCounters, outcomes: []u8) void {
+    const alloc = std.heap.page_allocator;
+    for (0..race_total_rounds) |r| {
+        const phase: u8 = if (r < race_sim_rounds) 0 else if (r < race_sim_rounds + race_ordered_rounds) 1 else 2;
+        var pool: ?Pool = null;
+        var outcome: u8 = 3;
+        if (phase == 0) {
+            ctx.gate.barrier();
+            if (Pool.init(alloc, poolTestOptions(ctx.configs, counters, .{ .push = raceDummyPush, .ctx = ctx }, ctx.listen, 1))) |p| {
+                pool = p;
+                outcome = 1;
+            } else |err| {
+                outcome = if (err == error.AddressInUse) 2 else 3;
+            }
+        } else {
+            ctx.gate.barrier();
+            const am_first = if (phase == 1) worker_idx == 0 else worker_idx == 1;
+            const ticket: u32 = @intCast(r + 1);
+            if (am_first) {
+                if (Pool.init(alloc, poolTestOptions(ctx.configs, counters, .{ .push = raceDummyPush, .ctx = ctx }, ctx.listen, 1))) |p| {
+                    pool = p;
+                    outcome = 1;
+                } else |err| {
+                    outcome = if (err == error.AddressInUse) 2 else 3;
+                }
+                ctx.first_done.store(ticket, .release);
+            } else {
+                while (ctx.first_done.load(.acquire) != ticket) {
+                    std.Thread.yield() catch |err| switch (err) {
+                        error.SystemCannotYield => {},
+                    };
+                }
+                if (Pool.init(alloc, poolTestOptions(ctx.configs, counters, .{ .push = raceDummyPush, .ctx = ctx }, ctx.listen, 1))) |p| {
+                    pool = p;
+                    outcome = 1;
+                } else |err| {
+                    outcome = if (err == error.AddressInUse) 2 else 3;
+                }
+            }
+        }
+        // Both threads have finished Pool.init before either pool is closed.
+        ctx.gate.barrier();
+        if (pool) |*p| p.deinit();
+        ctx.gate.barrier();
+        outcomes[r * 2 + worker_idx] = outcome;
+    }
+}
+
+test "two pools racing on one port never both succeed and leave no descriptors" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+
+    // Fixed port chosen from an ephemeral bind then released.
+    var probe = born.socket.Address.parseIp4("127.0.0.1", 0) catch unreachable;
+    const pfd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    try posix.bind(pfd, @ptrCast(&probe.any), probe.getOsSockLen());
+    var plen: posix.socklen_t = @sizeOf(born.socket.Address);
+    try posix.getsockname(pfd, @ptrCast(&probe.any), &plen);
+    posix.close(pfd);
+    const port = std.mem.bigToNative(u16, probe.in.port);
+
+    var listen_buf: [32]u8 = undefined;
+    const listen_str = try std.fmt.bufPrint(&listen_buf, "127.0.0.1:{d}", .{port});
+    var counters_a = try TestCounters.init();
+    defer counters_a.deinit();
+    var counters_b = try TestCounters.init();
+    defer counters_b.deinit();
+    var ctx = PoolRaceCtx{ .listen = listen_str, .configs = &configs };
+    var outcomes: [race_total_rounds * 2]u8 = undefined;
+
+    const fds_before = countOpenTestFds();
+    const th_a = try std.Thread.spawn(.{}, racePoolThread, .{ &ctx, 0, &counters_a, &outcomes });
+    const th_b = try std.Thread.spawn(.{}, racePoolThread, .{ &ctx, 1, &counters_b, &outcomes });
+    th_a.join();
+    th_b.join();
+    try testing.expectEqual(fds_before, countOpenTestFds());
+
+    const PhaseCounts = struct { both_ok: usize = 0, one_ok: usize = 0, both_fail: usize = 0, other_err: usize = 0 };
+    var phases = [_]PhaseCounts{ .{}, .{}, .{} };
+    for (0..race_total_rounds) |r| {
+        const a = outcomes[r * 2];
+        const b = outcomes[r * 2 + 1];
+        const p: usize = if (r < race_sim_rounds) 0 else if (r < race_sim_rounds + race_ordered_rounds) 1 else 2;
+        phases[p].other_err += @intFromBool(a == 3 or b == 3);
+        const ok_a = a == 1;
+        const ok_b = b == 1;
+        if (ok_a and ok_b) phases[p].both_ok += 1;
+        if (ok_a != ok_b) phases[p].one_ok += 1;
+        if (!ok_a and !ok_b and a != 3 and b != 3) phases[p].both_fail += 1;
+    }
+    const labels = [_][]const u8{ "simultaneous", "thread0-first", "thread1-first" };
+    for (phases, 0..) |pc, i| {
+        std.debug.print("race {s}: both_ok={d} one_ok={d} both_fail={d} other_err={d}\n", .{ labels[i], pc.both_ok, pc.one_ok, pc.both_fail, pc.other_err });
+        try testing.expectEqual(@as(usize, 0), pc.both_ok);
+        try testing.expectEqual(@as(usize, 0), pc.other_err);
+    }
+}
+
+test "multiple handshake threads share TLS connections across listeners" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+    const cert_paths = try testCertPaths(alloc, &tmp);
+    defer alloc.free(cert_paths[0]);
+    defer alloc.free(cert_paths[1]);
+
+    var counters = try TestCounters.init();
+    defer counters.deinit();
+    var sink = MultiSink{};
+    defer sink.releaseAll(&counters);
+
+    var pool = try Pool.init(alloc, poolTestOptions(&configs, &counters, .{ .push = MultiSink.push, .ctx = &sink }, "127.0.0.1:0", 4));
+    defer pool.deinit();
+    try pool.start();
+    for (pool.threads) |*t| try testing.expectEqual(pool.port(), t.listenerPort());
+
+    const target = try std.net.Address.parseIp4("127.0.0.1", pool.port());
+    const client_count = 32;
+    var handles: [client_count]TestClientHandle = undefined;
+    var opened: usize = 0;
+    defer for (handles[0..opened]) |*h| h.close();
+    for (0..client_count) |i| {
+        handles[i] = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+        opened += 1;
+    }
+    try testing.expect(sink.waitForCount(client_count));
+    try testing.expect(waitPoolHandovers(&pool, client_count));
+    pool.stop();
+
+    const stats = pool.aggregateStats();
+    try testing.expectEqual(@as(u64, client_count), stats.accepted);
+    try testing.expectEqual(@as(u64, client_count), stats.handovers);
+    var accepting_threads: usize = 0;
+    for (pool.threads) |*t| {
+        if (t.stats.accepted > 0) accepting_threads += 1;
+    }
+    std.debug.print("sharing: {d} of {d} threads accepted connections\n", .{ accepting_threads, pool.threads.len });
+    try testing.expect(accepting_threads > 1);
+
+    for (handles[0..opened]) |*h| h.close();
+    opened = 0;
+    sink.releaseAll(&counters);
+}
+
+test "pool restarts at once on same port with established and closing connections left over" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+    const cert_paths = try testCertPaths(alloc, &tmp);
+    defer alloc.free(cert_paths[0]);
+    defer alloc.free(cert_paths[1]);
+
+    var counters1 = try TestCounters.init();
+    defer counters1.deinit();
+    var counters2 = try TestCounters.init();
+    defer counters2.deinit();
+    var sink1 = MultiSink{};
+    defer sink1.releaseAll(&counters1);
+    var sink2 = MultiSink{};
+    defer sink2.releaseAll(&counters2);
+
+    var pool1 = try Pool.init(alloc, poolTestOptions(&configs, &counters1, .{ .push = MultiSink.push, .ctx = &sink1 }, "127.0.0.1:0", 2));
+    var pool1_live = true;
+    defer if (pool1_live) pool1.deinit();
+    try pool1.start();
+    const port = pool1.port();
+    const target = try std.net.Address.parseIp4("127.0.0.1", port);
+
+    // One client connection stays established; another is closed to leave a
+    // closing/TIME_WAIT socket on the port.
+    var held_client = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    defer held_client.close();
+    var closing_client = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    try testing.expect(sink1.waitForCount(2));
+    const conn_closing = sink1.take(0).?;
+    closeHandedConn(conn_closing, &counters1);
+    closing_client.close();
+
+    var listen_buf: [32]u8 = undefined;
+    const listen_str = try std.fmt.bufPrint(&listen_buf, "127.0.0.1:{d}", .{port});
+    pool1.stop();
+    pool1.deinit();
+    pool1_live = false;
+
+    var pool2 = try Pool.init(alloc, poolTestOptions(&configs, &counters2, .{ .push = MultiSink.push, .ctx = &sink2 }, listen_str, 2));
+    defer pool2.deinit();
+    try pool2.start();
+    try testing.expectEqual(port, pool2.port());
+
+    var new_client = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    new_client.close();
+    try testing.expect(sink2.waitForCount(1));
+    sink2.releaseAll(&counters2);
+}
+
+test "IPv6 loopback pool claims port and completes handshakes and port 0 settles threads" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+    const cert_paths = try testCertPaths(alloc, &tmp);
+    defer alloc.free(cert_paths[0]);
+    defer alloc.free(cert_paths[1]);
+
+    var counters1 = try TestCounters.init();
+    defer counters1.deinit();
+    var counters2 = try TestCounters.init();
+    defer counters2.deinit();
+    var sink1 = MultiSink{};
+    defer sink1.releaseAll(&counters1);
+
+    var pool = try Pool.init(alloc, poolTestOptions(&configs, &counters1, .{ .push = MultiSink.push, .ctx = &sink1 }, "[::1]:0", 3));
+    defer pool.deinit();
+    try pool.start();
+    const port = pool.port();
+    try testing.expect(port != 0);
+    for (pool.threads) |*t| try testing.expectEqual(port, t.listenerPort());
+
+    var listen_buf: [32]u8 = undefined;
+    const listen_str = try std.fmt.bufPrint(&listen_buf, "[::1]:{d}", .{port});
+    const fds_before = countOpenTestFds();
+    try testing.expectError(error.AddressInUse, Pool.init(alloc, poolTestOptions(&configs, &counters2, .{ .push = raceDummyPush, .ctx = &counters2 }, listen_str, 1)));
+    try testing.expectEqual(fds_before, countOpenTestFds());
+
+    const target = try std.net.Address.parseIp6("::1", port);
+    var h = try handshakeTestClient(alloc, target, cert_paths[0], cert_paths[1]);
+    try testing.expect(sink1.waitForCount(1));
+    try testing.expect(waitPoolHandovers(&pool, 1));
+    h.close();
+    sink1.releaseAll(&counters1);
+    try testing.expectEqual(@as(u64, 1), pool.aggregateStats().handovers);
+}
+
+test "pool reports AddressNotAvailable for non-local address without leaking descriptors" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var config = try genTestConfig(alloc, &tmp);
+    defer config.deinit();
+    var configs = try tls.SharedConfig.initBorrowed(alloc, &config);
+    defer configs.deinit();
+    var counters = try TestCounters.init();
+    defer counters.deinit();
+
+    const fds_before = countOpenTestFds();
+    try testing.expectError(error.AddressNotAvailable, Pool.init(alloc, poolTestOptions(&configs, &counters, .{ .push = raceDummyPush, .ctx = &counters }, "192.0.2.1:0", 2)));
+    try testing.expectEqual(fds_before, countOpenTestFds());
 }

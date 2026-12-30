@@ -622,6 +622,34 @@ fn reportRingFailure(err: anyerror, failure: *const credential_key.SyscallFailur
     );
 }
 
+/// Format startup listen failure for the step that failed, without side effects.
+fn listenFailureMessage(
+    buf: []u8,
+    step: server_mod.ListenStep,
+    err: anyerror,
+    socket_path: []const u8,
+    tls_addr: []const u8,
+) []const u8 {
+    const name = @errorName(err);
+    const formatted = switch (step) {
+        .unix_socket => if (err == error.AddressInUse)
+            std.fmt.bufPrint(buf, "another instance is listening on {s}", .{socket_path})
+        else
+            std.fmt.bufPrint(buf, "listening on {s} failed: {s}", .{ socket_path, name }),
+        .tls_listener => if (err == error.AddressInUse)
+            std.fmt.bufPrint(buf, "TLS address {s} is already in use", .{tls_addr})
+        else
+            std.fmt.bufPrint(buf, "listening on TLS address {s} failed: {s}", .{ tls_addr, name }),
+        .writer => std.fmt.bufPrint(buf, "writer startup failed: {s}", .{name}),
+        .crypto_pool => std.fmt.bufPrint(buf, "crypto pool startup failed: {s}", .{name}),
+        .backup_coordinator => std.fmt.bufPrint(buf, "backup coordinator startup failed: {s}", .{name}),
+        .tls_reload => std.fmt.bufPrint(buf, "TLS reload thread startup failed: {s}", .{name}),
+        .audit_reload => std.fmt.bufPrint(buf, "audit reload thread startup failed: {s}", .{name}),
+        .unix_socket_register => std.fmt.bufPrint(buf, "Unix socket registration failed: {s}", .{name}),
+    };
+    return formatted catch "startup failure message too long";
+}
+
 /// Startup message for a failed TLS configuration, naming the key and file.
 fn tlsConfigErrorMessage(
     arena: std.mem.Allocator,
@@ -926,14 +954,15 @@ pub fn run(
         return err;
     };
     srv.listen() catch |err| {
-        if (err == error.AddressInUse) {
-            std.log.err("another instance is listening on {s}", .{config.server.socket});
-        } else {
-            std.log.err("listening on {s} failed: {s}", .{
-                config.server.socket,
-                @errorName(err),
-            });
-        }
+        var msg_buf: [std.posix.PATH_MAX + 256]u8 = undefined;
+        const msg = listenFailureMessage(
+            &msg_buf,
+            srv.listen_step,
+            err,
+            config.server.socket,
+            config.server.listen orelse "(unconfigured)",
+        );
+        std.log.err("{s}", .{msg});
         return err;
     };
     std.log.info("identityd ready", .{});
@@ -1765,6 +1794,58 @@ test "ring failure advice chooses mlock EPERM, other mlock errno and mmap/madvis
             try testing.expect(std.mem.indexOf(u8, b, "allow.mlock") == null);
         }
     }
+}
+
+test "listen failure message covers every step and listener error kinds" {
+    const sock = "/tmp/identityd-test.sock";
+    const tls_addr = "127.0.0.1:9443";
+
+    for (std.meta.tags(server_mod.ListenStep)) |step| {
+        var buf: [256]u8 = undefined;
+        const msg = listenFailureMessage(&buf, step, error.OutOfMemory, sock, tls_addr);
+        const expected = switch (step) {
+            .unix_socket => "listening on /tmp/identityd-test.sock failed: OutOfMemory",
+            .tls_listener => "listening on TLS address 127.0.0.1:9443 failed: OutOfMemory",
+            .writer => "writer startup failed: OutOfMemory",
+            .crypto_pool => "crypto pool startup failed: OutOfMemory",
+            .backup_coordinator => "backup coordinator startup failed: OutOfMemory",
+            .tls_reload => "TLS reload thread startup failed: OutOfMemory",
+            .audit_reload => "audit reload thread startup failed: OutOfMemory",
+            .unix_socket_register => "Unix socket registration failed: OutOfMemory",
+        };
+        try testing.expectEqualStrings(expected, msg);
+
+        switch (step) {
+            .unix_socket => try testing.expect(std.mem.indexOf(u8, msg, tls_addr) == null),
+            .tls_listener => try testing.expect(std.mem.indexOf(u8, msg, sock) == null),
+            else => {
+                try testing.expect(std.mem.indexOf(u8, msg, sock) == null);
+                try testing.expect(std.mem.indexOf(u8, msg, tls_addr) == null);
+            },
+        }
+    }
+
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "another instance is listening on /tmp/identityd-test.sock",
+        listenFailureMessage(&buf, .unix_socket, error.AddressInUse, sock, tls_addr),
+    );
+    try testing.expectEqualStrings(
+        "listening on /tmp/identityd-test.sock failed: AccessDenied",
+        listenFailureMessage(&buf, .unix_socket, error.AccessDenied, sock, tls_addr),
+    );
+    const tls_in_use = listenFailureMessage(&buf, .tls_listener, error.AddressInUse, sock, tls_addr);
+    try testing.expectEqualStrings("TLS address 127.0.0.1:9443 is already in use", tls_in_use);
+    try testing.expect(std.mem.indexOf(u8, tls_in_use, "another instance") == null);
+    try testing.expect(std.mem.indexOf(u8, tls_in_use, sock) == null);
+    try testing.expectEqualStrings(
+        "listening on TLS address 127.0.0.1:9443 failed: AccessDenied",
+        listenFailureMessage(&buf, .tls_listener, error.AccessDenied, sock, tls_addr),
+    );
+    const tls_unavail = listenFailureMessage(&buf, .tls_listener, error.AddressNotAvailable, sock, "192.0.2.1:9443");
+    try testing.expectEqualStrings("listening on TLS address 192.0.2.1:9443 failed: AddressNotAvailable", tls_unavail);
+    try testing.expect(std.mem.indexOf(u8, tls_unavail, "AddressNotAvailable") != null);
+    try testing.expect(std.mem.indexOf(u8, tls_unavail, "192.0.2.1:9443") != null);
 }
 
 test "pid file inode check retries are bounded" {
