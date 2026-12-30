@@ -1,0 +1,57 @@
+#!/bin/sh
+
+# PROVIDE: identityd
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+
+# Add the following lines to /etc/rc.conf to enable identityd:
+#
+# identityd_enable (bool):   Set to NO by default.
+#                            Set it to YES to enable identityd.
+# identityd_config (str):    Configuration file.
+#                            Default: /usr/local/etc/identityd/identityd.conf
+# identityd_user (str):      User to run as (rc.subr switches with su -m).
+#                            Default: identityd
+# identityd_group (str):     Group of the created runtime and database directories
+#                            (rc.subr applies _group only for chroot).
+#                            Default: identityd
+# identityd_dbdir (str):     Database directory. Default: /var/db/identityd
+# identityd_rundir (str):    Runtime directory (pid file, socket).
+#                            Default: /var/run/identityd
+# identityd_flags (str):     Extra arguments for identityd. Default: empty
+
+. /etc/rc.subr
+
+name="identityd"
+rcvar="identityd_enable"
+
+load_rc_config $name
+
+: ${identityd_enable:=NO}
+: ${identityd_config:=/usr/local/etc/identityd/identityd.conf}
+: ${identityd_user:=identityd}
+: ${identityd_group:=identityd}
+: ${identityd_dbdir:=/var/db/identityd}
+: ${identityd_rundir:=/var/run/identityd}
+: ${identityd_flags:=}
+
+pidfile="${identityd_rundir}/${name}.pid"
+procname="/usr/local/sbin/identityd"
+# rc.subr runs the command under identityd_user once via su -m, so daemon(8)
+# does not get -u (which needs root). identityd owns the pid file (--pid-file)
+# and removes it before exit; daemon(8) does not get -p, whose supervisor-held
+# pidfile would remain while a predecessor stuck in exit blocks replacement.
+command="/usr/sbin/daemon"
+command_args="-f -S -T ${name} ${procname} --config ${identityd_config} --pid-file ${pidfile} ${identityd_flags}"
+required_files="${identityd_config}"
+start_precmd="identityd_prestart"
+extra_commands="reload"
+sig_reload="HUP"
+
+identityd_prestart()
+{
+	install -d -o "${identityd_user}" -g "${identityd_group}" -m 0750 "${identityd_rundir}"
+	install -d -o "${identityd_user}" -g "${identityd_group}" -m 0700 "${identityd_dbdir}"
+}
+
+run_rc_command "$1"

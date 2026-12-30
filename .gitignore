@@ -1,0 +1,6 @@
+zig-out/
+zig-cache/
+.zig-cache/
+*.core
+test/pki/out/
+AGENTS.local.md

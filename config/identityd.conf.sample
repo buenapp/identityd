@@ -1,0 +1,189 @@
+# identityd.conf.sample
+#
+# Sample configuration for identityd, an INI file. Copy it to
+# /usr/local/etc/identityd/identityd.conf and uncomment what you change.
+# Lines starting with '#' or ';' are comments. Inline comments are not
+# supported: a '#' or ';' after a value becomes part of the value.
+# Every key below is commented out and shows its built-in default.
+
+[server]
+# Path of the local Unix domain socket.
+# socket = /var/run/identityd/identityd.sock
+# Optional TCP listen address (host:port), an IPv4 literal, bracketed IPv6
+# literal or localhost. Unset by default: no TCP listener, Unix socket only.
+# Setting it requires [tls] cert, key, client_ca and at least one
+# [client.<name>] cert_uri.
+# listen = 127.0.0.1:7443
+# Event loop worker threads, each with its own connections. Default: the
+# CPUs the process may run on (its cpuset) minus crypto_threads, at least 1.
+# 1 to 256.
+# workers =
+# Threads for CPU-bound crypto (password hashing). Default: CPUs / 4, at
+# least 1. 1 to 64.
+# crypto_threads =
+# Maximum simultaneous connections across the daemon, 1 to 1048576.
+# Unset, it derives from the descriptor limit after a reserve. Explicit
+# values are refused at startup when the descriptor limit cannot hold them.
+# max_connections =
+
+[database]
+# Directory holding the LMDB environment.
+# path = /var/db/identityd
+# LMDB map size: logical map size for the database. A read-write open
+# reserves 256 times this size of address space (capped at 16 TiB on 64-bit;
+# 1 GiB on 32-bit), so writes cross this size without remapping; the map
+# doubles only when the reservation is exhausted or the platform refuses it.
+# The file stays sparse and grows with the data. Decimal digits with an
+# optional K, M or G suffix, at least 1M.
+# map_size = 64G
+# Most edges a hard delete of an identity or group removes together with
+# the entity (forward and reverse, in the same transaction). An entity with
+# more edges is refused with error code has_edges (7); remove its edges
+# first. 0 to 16384.
+# delete_edges_max = 1024
+# Most write requests the writer thread commits in one transaction (one
+# disk sync). 1 to 65536.
+# writer_batch = 1024
+# Most keys one writer transaction writes before it closes early, keeping it
+# below LMDB's dirty page limit. A single request above it runs alone.
+# 64 to 32768.
+# writer_dirty_keys = 16384
+# LMDB reader table slots: threads that may hold a read transaction at once
+# (each worker holds one). Default: 2 * workers + 8. At least workers + 1.
+# max_readers =
+
+[credentials]
+# Mandatory credential key file (absolute path outside the database
+# directory). Create it with `idctl keygen --out <path>` as the daemon's
+# effective user, or provision it with a secret manager agent. The daemon
+# refuses to start without a valid key file and never creates a key.
+# The key is locked in memory (mlock); if locking fails, the daemon refuses to
+# start, so in a FreeBSD jail set allow.mlock in the jail's host configuration.
+# key_file = /usr/local/etc/identityd/credential.key
+
+[backup]
+# Absolute directory for hot backups. It must already exist, be owned by
+# the daemon user, mode 0700, outside the database directory, not contain
+# the credential key file, and have every parent directory searchable by
+# the daemon user. Create the default as root with:
+#   install -d -o identityd -g identityd -m 0700 /var/db/identityd-backups
+# Backup is disabled when unset. The daemon holds
+# <directory>/.identityd-backup.lock for its lifetime and removes stale
+# .tmp-* directories at startup while holding it.
+# directory = /var/db/identityd-backups
+# Maximum write rate of backup output in bytes per second, parsed with an
+# optional K, M or G suffix. 1M to 4G, default 512M.
+# max_write_rate = 512M
+
+[audit]
+# Retention age in days (1..36500) or `forever`, default 365. Applied at
+# startup only; SIGHUP does not change it. Records are removed only when both
+# their wall and guard timestamps are older than retention relative to the
+# monotonic guard clock.
+# retention_days = 365
+
+[tls]
+# TLS listener keys. Any [tls] key requires [server] listen.
+#
+# SIGHUP (service identityd reload) reloads cert, key, client_ca and crl from
+# the startup paths below, and separately reloads `audit_read` and
+# `audit_expunge` booleans from [client.*] sections. No other key is reloaded:
+# ktls, handshake_threads,
+# handshake_queue, handshake_timeout_ms, max_tls_connections and every other
+# non-TLS key keep their startup values. Permission reload requires the
+# startup configuration path to be a readable regular file and matches client
+# sections by name; uid, cert_uri and client indices are never reloaded.
+# The files must be readable by the daemon's user (identityd by default)
+# when the reload happens. Write each new file beside the old one in the same
+# directory, rename each into place, and run `service identityd reload` only
+# after all new files are in place. A reload that sees a mixed certificate
+# and key pair fails and keeps the old configuration. A failed reload logs
+# the file and reason.
+#
+# Established TLS connections are not revalidated. They keep the server
+# certificate and client verification result from handshake time until the
+# connection closes: a client certificate revoked by a reloaded CRL stays
+# connected on an existing connection, while new handshakes are refused.
+#
+# To rotate the server certificate and key, replace cert and key with a
+# matching pair signed for the listener host name and run
+# `service identityd reload`. To rotate a CRL, write a fresh CRL file with a
+# valid nextUpdate and reload. Startup and reload log each CRL's issuer,
+# nextUpdate and remaining time; the daemon warns 7 days before the earliest
+# nextUpdate (immediately when less time remains) and logs an error at
+# expiry. An expired CRL refuses new handshakes until a fresh CRL is loaded.
+#
+# Server certificate chain (PEM). Unset by default.
+# cert = /usr/local/etc/identityd/server.crt
+# Server private key (PEM). Unset by default.
+# key = /usr/local/etc/identityd/server.key
+# CA bundle used to verify client certificates. Unset by default. Put only
+# the issuing CA here; PARTIAL_CHAIN makes each CA in this file a trust
+# anchor and the CRL check exempts only that last chain certificate.
+# client_ca = /usr/local/etc/identityd/client-ca.pem
+# Certificate revocation list (PEM). Unset by default. Every CRL must satisfy
+# lastUpdate <= now < nextUpdate; a CRL without nextUpdate is refused.
+# crl = /usr/local/etc/identityd/client.crl
+# Kernel TLS offload policy. require: a connection whose kernel cannot
+# offload both directions fails; prefer: offload what the kernel supports
+# and continue in user space. Unset: require.
+# ktls = require
+# Handshake threads, each with its own listener. Default: CPUs / 8
+# clamped to 1..8. 1 to 64.
+# handshake_threads =
+# Accepted, unfinished handshakes across all handshake threads. 16 to
+# 8192. Default: 2048.
+# handshake_queue = 2048
+# A handshake that does not complete within this many milliseconds is
+# closed. 100 to 60000. Default: 5000.
+# handshake_timeout_ms = 5000
+# Simultaneous TLS connections, 1 to 1048576. Unset, it derives from
+# physical memory: one sixteenth of it at 64 KiB per connection, at least
+# 256 and never above max_connections. An explicit value above
+# max_connections is refused at startup.
+# max_tls_connections =
+
+[argon2]
+# Argon2id memory cost in KiB: 8 to 1048576 and at least 8 x parallelism.
+# Applies to set_password and to the equal-cost run verify_password makes
+# for unknown ids.
+# memory_kib = 19456
+# Argon2id iteration count: 1 to 16.
+# iterations = 2
+# Argon2id parallelism (lanes): 1 to 8.
+# parallelism = 1
+
+[scram]
+# PBKDF2-SHA256 iterations in stored SCRAM credentials. 0 disables SCRAM;
+# otherwise 4096 to 10000000.
+# iterations = 4096
+
+# One [client.<name>] section per authorized client. Uncomment a
+# [client.<name>] section together with at least one of its keys. At least
+# one uid must be configured: without it the Unix socket refuses every
+# peer and the daemon refuses to start.
+# A Unix peer whose effective user id matches uid is identified as that
+# client. A TLS client must present a certificate with exactly one URI SAN
+# equal to cert_uri (identityd:client/<name>) and containing clientAuth EKU.
+# The client identity table (names, cert_uri, uid and client indices) is
+# startup data and is not reloaded. Only `audit_read` and `audit_expunge`
+# booleans reload on SIGHUP.
+
+# [client.mailserver]
+# URI SAN of the client's mTLS certificate (identityd:client/<name>).
+# cert_uri = identityd:client/mailserver
+
+# [client.idctl]
+# Local peer user id allowed to connect over the Unix socket.
+# uid = 0
+# Allow this local Unix client to request backups. Requires uid in the
+# section; TLS connections are refused for backup. Default: false.
+# backup = true
+# Allow this client to read audit log queries and run `idctl audit`. Works for
+# Unix peers and mutually authenticated TLS clients; uid is not required.
+# Only true and false are accepted. Default: false.
+# audit_read = true
+# Allow this local Unix client to run audit expunge (`idctl audit expunge`).
+# Requires uid in the section. TLS connections are refused with
+# AuditExpungeForbidden. Only true and false are accepted. Default: false.
+# audit_expunge = false

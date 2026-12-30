@@ -1,0 +1,17 @@
+.{
+    .name = .identityd,
+    .version = "0.2.6",
+    .dependencies = .{
+        .lmdb = .{
+            .url = "https://github.com/nDimensional/zig-lmdb/archive/refs/tags/v0.3.2.tar.gz",
+            .hash = "lmdb-0.3.2-6TpzoHE_AAAk2TZyIMXLiBTiGoCDd4ykSqHE91QzBE2L",
+        },
+        .born = .{
+            .url = "https://pacyworld.dev/pacyworld/born/archive/v0.3.0.tar.gz",
+            .hash = "born-0.3.0-Yg13wJfsFwDt6Vg5iObBSO8tiIbD5BlAsIexJDkX1e_d",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "config", "src", "LICENSE", "README.md" },
+    .minimum_zig_version = "0.15.2",
+    .fingerprint = 0x4bed98c57c6eda8,
+}
