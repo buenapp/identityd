@@ -186,7 +186,11 @@ pub const Client = struct {
             .allocator = allocator,
             .reply_timeout_ms = opts.reply_timeout_ms,
         };
-        errdefer client.close();
+        // A failed connect never sends close_notify from its cleanup.
+        errdefer {
+            client.failed = true;
+            client.close();
+        }
         client.tls_config = try createTlsConfig(allocator, opts);
         client.ep = try createEventPort(allocator);
 
@@ -210,12 +214,23 @@ pub const Client = struct {
         return client;
     }
 
+    /// Close the connection and release resources. Safe to call more than once.
+    /// On a usable TLS connection whose handshake completed, attempts
+    /// `ClientConn.shutdown` once to send close_notify before destroying the
+    /// connection. Never waits for the peer or retries on want_write, returns
+    /// no error and uses the socket's `SO_NOSIGPIPE` protection. After a TLS,
+    /// transport or framing failure or a timeout (`failed`) closes as before.
     pub fn close(self: *Client) void {
         if (self.ep) |ep| {
             if (self.fd >= 0) ep.purgeFd(self.fd);
             ep.cancelTimer(TIMER_ID);
         }
-        if (self.tls_conn) |conn| conn.destroy();
+        if (self.tls_conn) |conn| {
+            if (!self.failed and self.fd >= 0) {
+                _ = conn.shutdown() catch {};
+            }
+            conn.destroy();
+        }
         if (self.tls_config) |config| {
             config.deinit();
             self.allocator.destroy(config);

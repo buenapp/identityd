@@ -75,7 +75,10 @@ request. `ClientCertificateRefused` is reserved for a refusal by the server's TL
 
 After any timeout, transport I/O error, malformed or oversized received frame, or wrong request
 id, the connection is permanently unusable. Later calls return `ConnectionUnusable` before
-reading or writing, and `close` remains safe and idempotent. The Unix path applies the same rule
+reading or writing, and `close` remains safe and idempotent. On a usable TLS connection whose
+handshake completed, `close` attempts one non-blocking `close_notify` without waiting for the
+peer's reply or retrying on `WANT_WRITE`; after a failure, timeout or framing error it closes
+without `SSL_shutdown`. The Unix path applies the same rule
 to transport and framing failures so a desynchronized stream is never reused; successful Unix
 behavior is unchanged. An oversized outgoing payload is rejected before any bytes are written
 and does not poison the connection.

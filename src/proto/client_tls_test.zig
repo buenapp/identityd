@@ -400,6 +400,7 @@ const ServerMode = enum {
     oversized_frame,
     close_after_request,
     close_after_handshake,
+    reset_after_handshake,
 };
 
 const ServerFlavor = enum {
@@ -527,13 +528,13 @@ const TestServer = struct {
     fn runInner(self: *TestServer) !void {
         defer self.listener.stream.close();
         defer self.config.deinit();
-        const fd = try std.posix.accept(
+        var fd = try std.posix.accept(
             self.listener.stream.handle,
             null,
             null,
             std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK,
         );
-        defer std.posix.close(fd);
+        defer if (fd >= 0) std.posix.close(fd);
         try setNonblocking(fd);
         var ep = try born.EvPort.init(self.arena.allocator());
         defer ep.deinit();
@@ -672,6 +673,14 @@ const TestServer = struct {
                 defer frame.deinit(self.arena.allocator());
             },
             .close_after_handshake => {},
+            .reset_after_handshake => {
+                // Close with SO_LINGER 0 to send a TCP RST without close_notify.
+                const linger = extern struct { on: c_int, secs: c_int }{ .on = 1, .secs = 0 };
+                try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger));
+                std.posix.close(fd);
+                fd = -1;
+                return;
+            },
         }
     }
 
@@ -1605,4 +1614,60 @@ test "TLS client reports a refused TCP connection" {
     defer pki.deinit();
     const opts = try optionsFor(alloc, &pki, "identityd:server/main");
     try testing.expectError(error.CannotConnect, client.Client.connectTls(alloc, opts));
+}
+
+test "TLS client close after server close or reset returns promptly without SIGPIPE" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pki = try Pki.init(alloc);
+    defer pki.deinit();
+
+    const closed_server = try startServer(alloc, &pki, "server.pem", "server.key", "ca-issuing.pem", .close_after_handshake);
+    defer closed_server.destroy();
+    var opts = try optionsFor(alloc, &pki, "identityd:server/main");
+    opts.port = closed_server.port();
+    var closed_conn = try client.Client.connectTls(alloc, opts);
+    try closed_server.join();
+    const t0 = std.time.milliTimestamp();
+    closed_conn.close();
+    closed_conn.close();
+    try testing.expect(std.time.milliTimestamp() - t0 < 2000);
+
+    const rst_server = try startServer(alloc, &pki, "server.pem", "server.key", "ca-issuing.pem", .reset_after_handshake);
+    defer rst_server.destroy();
+    opts.port = rst_server.port();
+    var rst_conn = try client.Client.connectTls(alloc, opts);
+    try rst_server.join();
+    // The peer already sent RST; the client still considers the connection usable
+    // and calls close_notify without SIGPIPE and without waiting.
+    try testing.expect(!rst_conn.failed);
+    const t1 = std.time.milliTimestamp();
+    rst_conn.close();
+    rst_conn.close();
+    try testing.expect(std.time.milliTimestamp() - t1 < 2000);
+}
+
+test "TLS client close after reply timeout returns promptly without SSL_shutdown" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pki = try Pki.init(alloc);
+    defer pki.deinit();
+
+    const server = try startServer(alloc, &pki, "server.pem", "server.key", "ca-issuing.pem", .stall_reply);
+    defer server.destroy();
+    var opts = try optionsFor(alloc, &pki, "identityd:server/main");
+    opts.port = server.port();
+    opts.handshake_timeout_ms = 1000;
+    opts.reply_timeout_ms = 50;
+    var conn = try client.Client.connectTls(alloc, opts);
+    try testing.expectError(error.TimeLimitExceeded, conn.hasEdge("a", "e", "b"));
+    try testing.expect(conn.failed);
+
+    const t0 = std.time.milliTimestamp();
+    conn.close();
+    conn.close();
+    try testing.expect(std.time.milliTimestamp() - t0 < 2000);
+    try server.join();
 }

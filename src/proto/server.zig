@@ -7132,6 +7132,88 @@ test "peer close_notify half-closes after the reply is delivered" {
     try testing.expectEqual(@as(u64, 0), th.h.daemon.workers[0].stats.tls_eof_errors);
 }
 
+fn connectTlsProtocolClient(alloc: std.mem.Allocator, pki: *const TestPki, port: u16) !client_mod.Client {
+    const cert = try pki.path(alloc, "client.pem");
+    defer alloc.free(cert);
+    const key = try pki.path(alloc, "client.key");
+    defer alloc.free(key);
+    const ca = try pki.path(alloc, "ca-issuing.pem");
+    defer alloc.free(ca);
+    return client_mod.Client.connectTls(alloc, .{
+        .host = "127.0.0.1",
+        .port = port,
+        .cert_file = cert,
+        .key_file = key,
+        .ca_file = ca,
+        .server_uri = "identityd:server/main",
+    });
+}
+
+test "client close sends close_notify and leaves server TLS error counters at zero" {
+    var test_alloc = PoisonAllocator.init(testing.allocator);
+    defer test_alloc.deinit();
+    const alloc = test_alloc.allocator();
+    var pki = try TestPki.init(alloc);
+    defer pki.deinit();
+    var config = try testTlsConfig(alloc, &pki, .prefer, "ca-issuing.pem");
+    defer config.deinit();
+    var th: TlsHarness = undefined;
+    try th.start(&config, .{});
+    defer th.deinit();
+
+    var c = try connectTlsProtocolClient(alloc, &pki, th.port());
+    defer c.close();
+    const has = try c.hasEdge("user:a", "member_of", "user:b");
+    try testing.expect(!has);
+    try waitForTlsConnections(&th.h.daemon, 1);
+
+    const t0 = std.time.milliTimestamp();
+    c.close();
+    c.close();
+    try testing.expect(std.time.milliTimestamp() - t0 < 2000);
+
+    try waitForCloseCounters(&th.h.daemon);
+    th.stop();
+    try testing.expect(th.serve_error == null);
+    try expectNoLiveConnections(&th);
+    for (th.h.daemon.workers) |*w| {
+        try testing.expectEqual(@as(u64, 1), w.stats.tls_accepted);
+        try testing.expectEqual(@as(u64, 0), w.stats.tls_eof_errors);
+        try testing.expectEqual(@as(u64, 0), w.stats.tls_shutdown_failures);
+    }
+}
+
+test "client socket drop without close_notify still counts a server TLS eof error" {
+    var test_alloc = PoisonAllocator.init(testing.allocator);
+    defer test_alloc.deinit();
+    const alloc = test_alloc.allocator();
+    var pki = try TestPki.init(alloc);
+    defer pki.deinit();
+    var config = try testTlsConfig(alloc, &pki, .prefer, "ca-issuing.pem");
+    defer config.deinit();
+    var th: TlsHarness = undefined;
+    try th.start(&config, .{});
+    defer th.deinit();
+
+    var c = try connectTlsProtocolClient(alloc, &pki, th.port());
+    defer c.close();
+    const has = try c.hasEdge("user:a", "member_of", "user:b");
+    try testing.expect(!has);
+    try waitForTlsConnections(&th.h.daemon, 1);
+
+    // Drop the TCP descriptor without TLS close_notify; close() only releases SSL state.
+    posix.close(c.fd);
+    c.fd = -1;
+    c.close();
+
+    try waitForCloseCounters(&th.h.daemon);
+    th.stop();
+    try testing.expect(th.serve_error == null);
+    var eof_errors: u64 = 0;
+    for (th.h.daemon.workers) |*w| eof_errors += w.stats.tls_eof_errors;
+    try testing.expectEqual(@as(u64, 1), eof_errors);
+}
+
 test "TLS listener refuses TLS 1.2 and a serverAuth client certificate" {
     var test_alloc = PoisonAllocator.init(testing.allocator);
     defer test_alloc.deinit();

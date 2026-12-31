@@ -125,8 +125,12 @@
 # the issuing CA here; PARTIAL_CHAIN makes each CA in this file a trust
 # anchor and the CRL check exempts only that last chain certificate.
 # client_ca = /usr/local/etc/identityd/client-ca.pem
-# Certificate revocation list (PEM). Unset by default. Every CRL must satisfy
-# lastUpdate <= now < nextUpdate; a CRL without nextUpdate is refused.
+# Certificate revocation list (PEM). Optional and unset by default: identityd
+# runs without one. Recommended for hardened deployments whose CA publishes a
+# CRL and where refreshing this file is automated and monitored: once the CRL
+# expires, new TLS connections are refused and the daemon does not start.
+# identityd reads only this file and never downloads a CRL. Every CRL must
+# satisfy lastUpdate <= now < nextUpdate; a CRL without nextUpdate is refused.
 # crl = /usr/local/etc/identityd/client.crl
 # Kernel TLS offload policy. require: a connection whose kernel cannot
 # offload both directions fails; prefer: offload what the kernel supports

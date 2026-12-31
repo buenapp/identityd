@@ -153,7 +153,10 @@ including Unix-only clients.
 
 After a timeout, transport I/O error, malformed or oversized received frame, or wrong request id,
 the connection is permanently unusable. Later calls fail with `ConnectionUnusable`; `close`
-stays safe. The Unix path follows the same rule for transport and framing failures. On platforms
+stays safe to call again, returns no error and never waits for the peer or retries a write. On a
+usable TLS connection whose handshake finished, `close` sends one `close_notify` before closing;
+after a timeout, TLS or transport failure or framing error it closes without sending one. The
+Unix path follows the same rule for transport and framing failures. On platforms
 with `SO_NOSIGPIPE`, the TLS descriptor uses it without changing process signal handling. TLS
 connect fails with `NoSigpipe` where that descriptor option is unavailable; the Unix path still
 uses `MSG_NOSIGNAL`.
@@ -161,6 +164,46 @@ uses `MSG_NOSIGNAL`.
 If `idctl` reports `ConnectionLost` on its first TLS request, check the server log and the client's
 configured `cert_uri`; a valid certificate with an unconfigured URI is closed after the handshake
 without a TLS alert.
+
+### Certificate revocation lists (optional)
+
+A certificate revocation list (CRL) is a file from the CA that names certificates to refuse before
+they expire. identityd does not need one. With `[tls] crl` unset, it accepts every unexpired
+certificate that `client_ca` signed and that matches a configured `cert_uri`. Nothing has to be
+refreshed apart from the certificates themselves.
+
+identityd only reads the CRL from a local file. It never downloads one and needs no outbound
+network access. How the file reaches the host is up to you: any CA tool, a scheduled job, or a
+copy by hand.
+
+**Without a CRL**, withdraw a client in one of these ways:
+
+- Remove its `[client.<name>]` section, or its `cert_uri` if it also uses the Unix socket, and
+  restart identityd.
+- If its key was exposed but the client stays, issue a certificate with a new URI, for example
+  `identityd:client/mailserver-2`, set `cert_uri` to match and restart identityd. The old
+  certificate no longer matches.
+
+A restart also closes connections that are already open. Shorter certificate lifetimes limit how
+long an exposed key is useful.
+
+**Hardened deployments should use a CRL** when their CA publishes one and its refresh is automated
+and monitored. It refuses a revoked certificate after a reload, without a configuration change or
+a restart.
+
+Before setting `crl`, plan for its expiry. Every CRL carries a `nextUpdate` time. After that time
+identityd refuses all new TLS connections, and it does not start, until a current CRL is in place.
+Open connections and the Unix socket of a running daemon keep working. To stay clear of that:
+
+- Have the CA issue lists that are valid for much longer than the refresh interval, for example
+  valid for 7 days and refreshed daily.
+- Replace the file by renaming a new one into place, then run `service identityd reload`.
+- Monitor the refresh itself. identityd warns in its log 7 days before `nextUpdate`, or at every
+  start and reload when less time remains, so lists valid for 7 days or less always log the
+  warning.
+
+To stop using a CRL, unset `crl` and restart identityd. Certificates it had revoked are then
+accepted again until they expire, so withdraw those clients as described above first.
 
 ## Key file
 
